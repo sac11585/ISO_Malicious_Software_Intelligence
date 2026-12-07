@@ -1,0 +1,668 @@
+﻿#requires -Version 5.1
+# API-only public repository intelligence. No repository code is executed.
+param([switch]$SelfTest)
+$script:engineSource = $null
+$ErrorActionPreference='Stop'
+$script:githubToken=''
+$script:blobCache=@{}
+function GitHubAuthHeaders($u,$token){
+ if($u.Scheme -eq 'https' -and $u.Host -eq 'api.github.com' -and $u.Port -eq 443 -and !$u.UserInfo -and $token){return @{Authorization=('Bearer '+$token)}}
+ return @{}
+}
+function Enc($s){[uri]::EscapeDataString([string]$s)}
+function RateMessage($headers,$code,$body=''){
+ $remaining=[string]$headers['X-RateLimit-Remaining'];$reset=[string]$headers['X-RateLimit-Reset'];$limit=[string]$headers['X-RateLimit-Limit'];$retry=[string]$headers['Retry-After'];$resource=[string]$headers['X-RateLimit-Resource']
+ $when='Reset time unavailable';$epoch=0L
+ if([long]::TryParse($reset,[ref]$epoch)){try{$when=[DateTimeOffset]::FromUnixTimeSeconds($epoch).ToLocalTime().ToString('yyyy-MM-dd h:mm:ss tt zzz')}catch{}}
+ if($remaining -eq '0'){return "GitHub API rate limit exceeded (HTTP $code; resource: $resource; remaining: 0/$limit). Retry after $when (local time)."}
+ if($code -eq 429 -or $retry -or $body -match '(?i)secondary rate limit|abuse detection|rate limit exceeded') {if($retry){return "GitHub API temporarily rate limited (HTTP $code). Retry-After: $retry (seconds or HTTP date)."};return "GitHub API temporarily rate limited (HTTP $code). Wait at least one minute before retrying; exact reset unavailable."}
+ return "GitHub API access forbidden (HTTP $code); rate limiting not confirmed."
+}
+function CheckGitHubBudget {
+ $r=Api 'https://api.github.com/rate_limit';$c=$r.resources.core
+ if($null -eq $c -or $null -eq $c.remaining){throw 'GitHub rate limit response missing core allowance'}
+ $when=[DateTimeOffset]::FromUnixTimeSeconds([long]$c.reset).ToLocalTime().ToString('yyyy-MM-dd h:mm:ss tt zzz')
+ $authLabel=if($script:githubToken){'Authenticated'}else{'Unauthenticated'}
+ $script:budget="$authLabel GitHub core API: $($c.remaining)/$($c.limit) remaining; resets $when (local time)."
+ if($null -ne $status){$status.Text=$script:budget;$form.Refresh()}
+ if([int]$c.remaining -eq 0){throw "GitHub API rate limit exceeded (pre-check; remaining: 0/$($c.limit)). Retry after $when (local time)."}
+}
+function RowColor($status){switch($status){'Registry version found'{'#DCFCE7'};'No known match'{'#DCFCE7'};'Hash match'{'#DCFCE7'};'No known detections'{'#DCFCE7'};'Suspicious detections'{'#FCE0E0'};'Reported malicious match'{'#FCE0E0'};'Potential match'{'#FCE0E0'};'Hash mismatch'{'#FCE0E0'};'Potential activity identified'{'#FCE0E0'};'Confirmed activity identified'{'#FCE0E0'};default{'#F1F5F9'}}}
+function Api($url,$body=$null){
+ if($null -ne $script:progressState -and $script:progressState.Cancel){throw 'Skipped: assessment cancelled or time limit reached'}
+
+ if($null -ne $script:progressState){$script:progressState.Stage='Querying '+([uri]$url).Host+' | records: '+$script:rows.Count}
+ $u=[uri]$url
+ if($u.Scheme -ne 'https' -or ($u.Host -notin @('api.github.com','api.osv.dev','api.scorecard.dev','registry.npmjs.org','pypi.org','api.nuget.org','rubygems.org','crates.io') -and !(@(ApprovedMirrorBases | Where-Object {$url.StartsWith($_.TrimEnd('/')+'/',[StringComparison]::Ordinal)}).Count)) -or $u.Port -ne 443 -or $u.UserInfo){throw 'Unapproved endpoint'}
+ if($u.Host -eq 'api.github.com' -and $u.AbsolutePath -ne '/rate_limit' -and $u.AbsolutePath -notlike '/search/*' -and $script:coreBlocked){throw ('Skipped: '+$script:coreBlocked)}
+ $p=@{Uri=$u;UseBasicParsing=$true;MaximumRedirection=0;TimeoutSec=25;Headers=@{'User-Agent'='ISO-Malicious-Intelligence/1.3.4';Accept='application/json'}}
+ foreach($entry in (GitHubAuthHeaders $u $script:githubToken).GetEnumerator()){$p.Headers[$entry.Key]=$entry.Value}
+ if($u.Host -eq 'api.github.com' -and $u.AbsolutePath -match '/git/blobs/[a-f0-9]{40}$' -and $script:blobCache.ContainsKey($url)){return $script:blobCache[$url]}
+ if($null -ne $body){$p.Method='Post';$p.ContentType='application/json';$p.Body=ConvertTo-Json -InputObject $body -Depth 15 -Compress}
+ try{$r=Invoke-WebRequest @p}catch{
+  $resp=$_.Exception.Response
+  if($u.Host -eq 'api.github.com' -and $resp -and [int]$resp.StatusCode -in @(403,429)){
+   $message=RateMessage $resp.Headers ([int]$resp.StatusCode) ([string]$_.ErrorDetails.Message)
+   if([string]$resp.Headers['X-RateLimit-Remaining'] -eq '0' -and [string]$resp.Headers['X-RateLimit-Resource'] -eq 'core'){$script:coreBlocked=$message}
+   throw $message
+  }
+  if($u.Host -eq 'api.github.com'){
+   if($resp -and [int]$resp.StatusCode -eq 401){throw 'GitHub authentication failed (HTTP 401). Check token validity and expiration.'}
+   if($resp){$diagnostic='';if([int]$resp.StatusCode -eq 422){try{$err=ConvertFrom-Json -InputObject ([string]$_.ErrorDetails.Message);$diagnostic=(@($err.message)+@($err.errors|ForEach-Object {"$($_.resource) $($_.field) $($_.code) $($_.message)"})) -join '; ';$diagnostic=$diagnostic -replace '[\r\n]',' ';if($script:githubToken){$diagnostic=$diagnostic.Replace($script:githubToken,'[redacted]')};$diagnostic=$diagnostic -replace '(?i)(github_pat_|gh[pousr]_)[A-Za-z0-9_]+','[redacted]';if($diagnostic.Length -gt 600){$diagnostic=$diagnostic.Substring(0,600)}}catch{$diagnostic='Validation details unavailable'}};throw "GitHub API request failed (HTTP $([int]$resp.StatusCode)). $diagnostic"}
+   throw 'GitHub API connection failed. Check network connectivity and TLS.'
+  };throw
+ }
+ if($r.RawContentLength -gt 12000000){throw 'Response exceeds processing limit'}
+ $result=ConvertFrom-Json -InputObject $r.Content
+ if($u.Host -eq 'api.github.com' -and $u.AbsolutePath -match '/git/blobs/[a-f0-9]{40}$'){$script:blobCache[$url]=$result}
+ $result
+}
+function Row($source,$subject,$status,$detail,$id='',$reference=''){
+ if($detail -match '^Skipped:'){$status='Skipped'}elseif($detail -match '^GitHub API (rate limit exceeded|temporarily rate limited)'){$status='Rate limit exceeded'}
+ $script:rows.Add([pscustomobject]@{Source=$source;Subject=$subject;Status=$status;Detail=$detail;Advisory=$id;Reference=$reference;UTC=[datetime]::UtcNow.ToString('o');DetectionReason=if($status -eq 'Reported malicious match'){'Active OSV MAL record or alias; exact query'}elseif($status -eq 'Potential match'){'Malware advisory or explicit incident wording; verify scope'}else{''}})
+}
+function Gap($subject,$detail,$status='Partial'){Row 'Coverage' $subject $status $detail}
+function Candidate($eco,$name,$version,$path){
+ $name=[string]$name;$version=[string]$version
+ if($eco -eq 'PyPI'){$name=($name.ToLowerInvariant() -replace '[-_.]+','-')}
+ if($name -notmatch '^[A-Za-z0-9@][A-Za-z0-9@._+:/-]{0,250}$' -or $version -notmatch '^v?\d[A-Za-z0-9.+!_-]{0,120}$'){Gap $path "Unresolved or unsupported dependency: $name $version";return}
+ $key="$eco|$name|$version"
+ if($script:deps.ContainsKey($key)){$d=$script:deps[$key];$d.EvidencePaths=@($d.EvidencePaths+@($path)|Select-Object -Unique);if($d.Context -eq 'Supplemental' -and (Context $path) -ne 'Supplemental'){$d.Context=Context $path;$d.Evidence=$path}}else{$script:deps[$key]=[pscustomobject]@{Ecosystem=$eco;Name=$name;Version=$version;Evidence=$path;Context=(Context $path);EvidencePaths=@($path)}}
+}
+# Dictionary JSON parser preserves empty npm root keys on Windows PowerShell 5.1.
+function ReadLockJson($content){
+ Add-Type -AssemblyName System.Web.Extensions
+ $parser=New-Object System.Web.Script.Serialization.JavaScriptSerializer
+ $parser.MaxJsonLength=2000000; $parser.RecursionLimit=128
+ return ,($parser.DeserializeObject($content))
+}
+function Context($path){
+ if($path -match '(?i)(^|/)(fixtures|testdata|samples|examples|docs)(/|$)'){return 'Supplemental'}
+ if($path -match '(?i)(^|/)(test|tests|testing)(/|$)|requirements-dev'){return 'Development/test'}
+ return 'Project or unknown'
+}
+function ParsePythonDeclaration($value,$path){
+ if($value -match '^\s*([A-Za-z0-9_.-]+)(?:\[[^\]]+\])?\s*(.*?)\s*$'){
+ $n=$Matches[1];$r=$Matches[2];if($r -match '^==([\w.+!-]+)$'){Candidate PyPI $n $Matches[1] $path}else{RangeCandidate PyPI $n $r $path;Gap $path "Unresolved Python declaration: $value"}
+ }else{Gap $path "Unsupported Python declaration: $value"}
+}
+function ParsePyproject($path,$content){
+ # Limited literal PEP 621 and build-system arrays; never evaluate TOML or code.
+ $section='';$pending=$false;$count=0
+ foreach($line in ($content -split '\r?\n')){
+ if($line -match '^\s*\[([^\]]+)\]\s*(?:#.*)?$'){$section=$Matches[1];$pending=$false;continue}
+ if(!$pending){
+ if(($section -eq 'project' -and $line -match '^\s*dependencies\s*=\s*\[(.*)$') -or ($section -eq 'build-system' -and $line -match '^\s*requires\s*=\s*\[(.*)$') -or ($section -in @('project.optional-dependencies','dependency-groups') -and $line -match '^\s*[\w.-]+\s*=\s*\[(.*)$')){$line=$Matches[1];$pending=$true}else{continue}}
+ $pattern='"([^"\\]*)"|''([^'']*)'''
+ foreach($match in [regex]::Matches($line,$pattern)){$value=if($match.Groups[1].Success){$match.Groups[1].Value}else{$match.Groups[2].Value};ParsePythonDeclaration $value $path;$count++}
+ $rest=[regex]::Replace($line,$pattern,'') -replace '#.*$','';if($rest -match '\]'){$pending=$false};if($rest -match '[^\s,\]]'){Gap $path 'Unsupported TOML array syntax'}
+ }
+ Gap $path "Limited static pyproject extraction ($count declarations); dynamic metadata, Poetry tables, complex TOML and resolved versions not fully assessed"
+}
+function ParseManifest($path,$content){
+ $leaf=($path -split '/')[-1]
+ if($leaf -match '(?i)(?:^|[.-])schema(?:[.-]|$)' -and $leaf -match '\.json$'){Row 'Scope' $path 'Information' 'Schema definition; not a dependency inventory';return}
+ switch -Regex ($leaf){
+ '^pyproject\.toml$' {ParsePyproject $path $content;break}
+ '^requirements.*\.txt$' {foreach($line in ($content -split '\r?\n')){if($line -match '^\s*([\w.-]+)\s*==\s*([\w.+!-]+)\s*(?:#.*)?$'){Candidate PyPI $Matches[1] $Matches[2] $path}elseif($line.Trim() -and !$line.Trim().StartsWith('#')){if($line -match '^\s*([\w.-]+)\s*((?:[<>=!~].*)?)$'){RangeCandidate PyPI $Matches[1] $Matches[2] $path};Gap $path ("Unresolved requirement: "+$line.Trim())}};break}
+ '^(package-lock|npm-shrinkwrap)\.json$' {$j=ReadLockJson $content;if($j['lockfileVersion'] -notin @(2,3) -or !$j['packages']){Gap $path 'Only npm lockfile v2/v3 supported';break};foreach($key in $j['packages'].Keys){if($key -match '(?:^|/)node_modules/((?:@[^/]+/)?[^/]+)$'){$n=$Matches[1];$v=$j['packages'][$key];if($v['link'] -or ($v['resolved'] -and $v['resolved'] -notmatch '^https://registry\.npmjs\.org/')){Gap $path "External or linked npm package: $n"}else{if($v['name']){$n=$v['name']};Candidate npm $n $v['version'] $path}}elseif($key){Gap $path "Non-registry lock entry: $key"}};break}
+ '^package\.json$' {$j=ConvertFrom-Json $content;foreach($k in @('dependencies','devDependencies','optionalDependencies','peerDependencies')){if($j.$k){foreach($p in $j.$k.PSObject.Properties){if($p.Value -match '^v?\d[A-Za-z0-9.+!_-]*$'){Candidate npm $p.Name $p.Value $path}else{RangeCandidate npm $p.Name $p.Value $path;Gap $path ("Unresolved npm declaration: "+$p.Name+" "+$p.Value)}}}};break}
+ '^packages\.lock\.json$' {$j=ConvertFrom-Json $content;foreach($f in $j.dependencies.PSObject.Properties){foreach($p in $f.Value.PSObject.Properties){if($p.Value.type -ne 'Project'){Candidate NuGet $p.Name $p.Value.resolved $path}}};break}
+ '^composer\.lock$' {$j=ConvertFrom-Json $content;foreach($p in @($j.packages)+@($j.'packages-dev')){if($p){Candidate Packagist $p.name $p.version $path}};break}
+ '^Pipfile\.lock$' {$j=ConvertFrom-Json $content;foreach($k in @('default','develop')){if($j.$k){foreach($p in $j.$k.PSObject.Properties){if($p.Value.version -match '^==(.+)$'){Candidate PyPI $p.Name $Matches[1] $path}else{Gap $path 'Non-exact Pipfile dependency'}}}};break}
+ '^(Cargo|poetry|uv)\.lock$' {$eco=if($leaf -eq 'Cargo.lock'){'crates.io'}else{'PyPI'};foreach($block in ($content -split '(?m)^\[\[package\]\]\s*$' | Select-Object -Skip 1)){if($block -match '(?m)^name\s*=\s*"([^"\r\n]+)"'){$n=$Matches[1];if($block -match '(?m)^version\s*=\s*"([^"\r\n]+)"'){Candidate $eco $n $Matches[1] $path}else{Gap $path 'Missing version'}}};Gap $path 'Limited TOML extraction; source identity and nested metadata not fully validated';break}
+ '^go\.sum$' {foreach($line in ($content -split '\r?\n')){if($line -match '^(\S+)\s+(v\S+?)(?:/go\.mod)?\s+h1:'){Candidate Go $Matches[1] $Matches[2] $path}};Gap $path 'go.sum may contain modules not selected by the build';break}
+ '^gradle\.lockfile$' {foreach($line in ($content -split '\r?\n')){if($line -match '^([^:#=]+):([^:=]+):([^=]+)='){Candidate Maven ($Matches[1]+':'+$Matches[2]) $Matches[3] $path}};break}
+ '^Gemfile\.lock$' {foreach($line in ($content -split '\r?\n')){if($line -match '^    ([\w.-]+) \(([^ ,)]+)\)$'){Candidate RubyGems $Matches[1] $Matches[2] $path}};Gap $path 'Gem source and platform selection not fully validated';break}
+ '^Dockerfile$' {foreach($line in ($content -split '\r?\n')){if($line -match '^\s*FROM\s+(.+)$'){Row 'Container reference' $path 'Information' $Matches[1]}};Gap $path 'Container images and RUN-installed packages not resolved or scanned';break}
+ '(sbom|cyclonedx|spdx|bom).*\.json$' {ParseSbom $path $content;break}
+ default {Gap $path 'Manifest recognized but parser not implemented in v1.3.4' 'Not supported'}
+ }
+}
+function IsMal($a){$a.id -like 'MAL-*' -or @($a.aliases|Where-Object {$_ -like 'MAL-*'}).Count -gt 0}
+function Incident($s){[string]$s -match '(?i)\b(?:malware|backdoor|malicious code|malicious payload)\s+(?:was|were|has been|had been)\s+(?:inserted|introduced|embedded|injected|published|distributed)|\b(?:release|package|maintainer account|repository)\s+(?:was|were|has been|had been)\s+compromised\b|\b(?:published|distributed)\s+(?:a |the )?malicious (?:package|release)\b'}
+function RangeCandidate($eco,$name,$range,$path){
+ if($eco -eq 'PyPI'){$name=$name.ToLowerInvariant() -replace '[-_.]+','-'}
+ if($name -notmatch '^[A-Za-z0-9@][A-Za-z0-9@._+:/-]{0,250}$'){Gap $path 'Unsupported package identity';return}
+ $script:ranges["$eco|$name|$range"]=[pscustomobject]@{Ecosystem=$eco;Name=$name;Range=$range;Evidence=$path;Context=(Context $path);EvidencePaths=@($path)}
+}
+# Conservative numeric-only range exclusion. Unknown syntax never rules out a match.
+function RangeAllows($range,$version){
+ if($range -notmatch '^\s*(>=|<=|>|<|==)\s*(\d+(?:\.\d+){0,3})\s*$'){return $true}
+ $op=$Matches[1];$bound=$Matches[2]
+ if($version -notmatch '^\d+(?:\.\d+){0,3}$'){return $true}
+ try{$a=[version]((($version.Split('.')+@('0','0','0'))[0..3])-join '.');$b=[version]((($bound.Split('.')+@('0','0','0'))[0..3])-join '.');switch($op){'>=' {return $a -ge $b};'<=' {return $a -le $b};'>' {return $a -gt $b};'<' {return $a -lt $b};'==' {return $a -eq $b}}}catch{return $true}
+ return $true
+}
+function CheckRange($d){
+ $subject="$($d.Ecosystem):$($d.Name) $($d.Range)"
+ try{$r=Api 'https://api.osv.dev/v1/query' @{package=@{ecosystem=$d.Ecosystem;name=$d.Name}};$found=0
+ foreach($a in @($r.vulns|Where-Object {$_})){if($a.withdrawn -or !(IsMal $a)){continue};$possible=$false
+ foreach($af in @($a.affected|Where-Object {$_.package.name -ieq $d.Name -and $_.package.ecosystem -eq $d.Ecosystem})){
+ if($af.ranges -or !$af.versions -or $d.Ecosystem -ne 'PyPI'){$possible=$true}else{foreach($v in $af.versions){if(RangeAllows $d.Range $v){$possible=$true}}}}
+ if($possible){$found++;Row 'OSV / OpenSSF' $subject 'Potential match' ('Package-level malware record; resolved version unknown: '+$a.summary) $a.id ('https://osv.dev/vulnerability/'+$a.id)}}
+ if(!$found){Row 'OSV / OpenSSF' $subject 'Information' 'No applicable explicit malware record identified in returned package-level data; version unresolved'}
+ if($r.next_page_token){Gap $subject 'Package-level results paginated; further results not checked'}
+ }catch{Row 'OSV / OpenSSF' $subject 'Unavailable' $_.Exception.Message}
+}
+function ParseSbom($path,$content){
+ $j=ConvertFrom-Json $content
+ if($j.bomFormat -eq 'CycloneDX'){$nodes=@($j.components);while($nodes.Count){$next=@();foreach($c in $nodes){if($c.components){$next+=@($c.components)};SbomPurl $c.purl $path};$nodes=$next}}
+ elseif($j.spdxVersion -like 'SPDX-2.*'){foreach($c in $j.packages){$refs=@($c.externalRefs|Where-Object {$_.referenceType -eq 'purl'});if(!$refs.Count){Gap $path ('SPDX package without purl: '+$c.name)};foreach($r in $refs){SbomPurl $r.referenceLocator $path}}}
+ else{Gap $path 'Unsupported SBOM format' 'Not supported';return}
+ Gap $path 'SBOM inventory is publisher supplied; completeness and build correspondence not verified'
+}
+function SbomPurl($purl,$path){
+ if($purl -notmatch '^pkg:([^/]+)/([^@?#]+)@([^?#]+)(?:[?#].*)?$'){Gap $path 'Missing or unsupported versioned package URL';return}
+ $type=$Matches[1];$name=[uri]::UnescapeDataString($Matches[2]);$v=[uri]::UnescapeDataString($Matches[3]);$map=@{pypi='PyPI';npm='npm';nuget='NuGet';maven='Maven';gem='RubyGems';golang='Go';cargo='crates.io';composer='Packagist'}
+ if(!$map.ContainsKey($type)){Gap $path "Unsupported purl type: $type";return};if($type -eq 'maven'){$name=$name -replace '/',':'};Candidate $map[$type] $name $v $path
+}
+function CheckOSV($query,$subject){try{$r=Api 'https://api.osv.dev/v1/query' $query;if($null -eq $r){throw 'Empty response'};$found=0;foreach($a in @($r.vulns|Where-Object {$_})){if($a.withdrawn){continue};if(IsMal $a){$found++;Row 'OSV / OpenSSF' $subject 'Reported malicious match' $a.summary $a.id ('https://osv.dev/vulnerability/'+$a.id)}elseif(Incident ($a.summary+' '+$a.details)){$found++;Row 'OSV / OpenSSF' $subject 'Potential match' $a.summary $a.id ('https://osv.dev/vulnerability/'+$a.id)}};if(!$found){Row 'OSV / OpenSSF' $subject 'No known match' 'No active malware or incident indicator returned'};if($r.next_page_token){Gap $subject 'OSV results paginated; further results not checked'}}catch{Row 'OSV / OpenSSF' $subject 'Unavailable' $_.Exception.Message}}
+function CheckDependencies {
+ $items=@($script:deps.Values|Sort-Object Ecosystem,Name,Version)
+ # Batch lookup followed by detail retrieval for active malware/incident evidence.
+ for($i=0;$i -lt $items.Count;$i+=100){$batch=@($items|Select-Object -Skip $i -First 100);$queries=@($batch|ForEach-Object {@{package=@{ecosystem=$_.Ecosystem;name=$_.Name};version=$_.Version}});try{$r=Api 'https://api.osv.dev/v1/querybatch' @{queries=$queries};if(@($r.results).Count -ne $batch.Count){throw 'Unexpected batch response'};for($j=0;$j -lt $batch.Count;$j++){$d=$batch[$j];$s="$($d.Ecosystem):$($d.Name)@$($d.Version)";if($r.results[$j].vulns -or $r.results[$j].next_page_token){CheckOSV $queries[$j] $s}else{Row 'OSV / OpenSSF' $s 'No known match' 'No advisory returned for declared version'}}}catch{foreach($d in $batch){Row 'OSV / OpenSSF' "$($d.Ecosystem):$($d.Name)@$($d.Version)" 'Unavailable' $_.Exception.Message}}}
+ foreach($d in $script:ranges.Values){CheckRange $d}
+ if(!$script:coreBlocked -and !($script:progressState -and $script:progressState.Cancel)){try{$budgetNow=Api 'https://api.github.com/rate_limit';$need=0;foreach($group in @($items|Group-Object Ecosystem)){$need+=[math]::Ceiling($group.Count/10)};if($budgetNow.resources.core.remaining -lt $need){Row 'GitHub budget' 'Advisory batches' 'Information' "Estimated $need batch requests; remaining $($budgetNow.resources.core.remaining). Use an authorized PAT for broader coverage."}}catch{Row 'GitHub budget' 'Advisory batches' 'Unavailable' $_.Exception.Message}}
+ $map=@{PyPI='pip';npm='npm';NuGet='nuget';Maven='maven';RubyGems='rubygems';Go='go';'crates.io'='rust';Packagist='composer'}
+ foreach($g in @($items|Group-Object Ecosystem)){for($i=0;$i -lt $g.Count;$i+=10){$b=@($g.Group|Select-Object -Skip $i -First 10);$s=($b|ForEach-Object {"$($_.Name)@$($_.Version)"}) -join ', ';$aff=($b|ForEach-Object {Enc "$($_.Name)@$($_.Version)"}) -join ',';try{$a=@(Api ('https://api.github.com/advisories?type=malware&is_withdrawn=false&per_page=100&ecosystem='+$map[$g.Name]+'&affects='+$aff)|Where-Object {$_});if(!$a.Count){Row 'GitHub malware' $s 'No known match' 'No malware advisory returned for batch'};foreach($h in $a){if(!$h.withdrawn_at){Row 'GitHub malware' $s 'Potential match' $h.summary $h.ghsa_id $h.html_url}};if($a.Count -ge 100){Gap $s 'GitHub advisory page limit reached'}}catch{Row 'GitHub malware' $s 'Unavailable' $_.Exception.Message}}}
+}
+function Assess($url,$ref){
+ if($url -notmatch '^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})/?$'){throw 'Enter a public https://github.com/owner/repository URL'}
+ $owner=$Matches[1];$repo=$Matches[2] -replace '\.git$','';if($repo -in @('.','..','')){throw 'Invalid repository'}
+ $identity="$owner/$repo";$base="https://api.github.com/repos/$identity"
+ $script:searches=@("(`"$identity`" OR `"$repo`") (malware OR malicious OR backdoor OR trojan OR compromised OR hijacked OR `"supply chain attack`" OR `"credential theft`" OR exfiltration)")
+ CheckGitHubBudget
+ $meta=Api $base;if($meta.private -or $meta.full_name -ine $identity){throw 'Public repository identity could not be verified'}
+ if(!$ref){$ref=$meta.default_branch};$commit=Api "$base/commits/$(Enc $ref)";$sha=[string]$commit.sha;if($sha -notmatch '^[a-f0-9]{40}$'){throw 'Invalid commit response'}
+ $script:target=[pscustomobject]@{Repository=$identity;Revision=$ref;Commit=$sha;RepositoryID=$meta.id;UTC=[datetime]::UtcNow.ToString('o')}
+ Row 'Identity' $identity 'Information' "Commit $sha; signature verified: $($commit.commit.verification.verified); license: $($meta.license.spdx_id); archived: $($meta.archived)"
+ CheckOSV @{commit=$sha} $sha
+ try{$tree=Api "$base/git/trees/${sha}?recursive=1";if($tree.truncated){Gap $identity 'GitHub tree truncated'};if(!$tree.tree){Gap $identity 'No tree entries returned'}
+ $files=@($tree.tree|Where-Object {$_.type -eq 'blob' -and $_.path -match '(?i)(^|/)(requirements[^/]*\.txt|package\.json|package-lock\.json|npm-shrinkwrap\.json|packages\.lock\.json|composer\.lock|Pipfile\.lock|Cargo\.lock|poetry\.lock|uv\.lock|go\.sum|gradle\.lockfile|Gemfile\.lock|pyproject\.toml|yarn\.lock|pnpm-lock\.yaml|pom\.xml|build\.gradle(?:\.kts)?|go\.mod|Gemfile|Cargo\.toml|composer\.json|.*\.csproj|packages\.config|Directory\.Packages\.props|Dockerfile|.*(?:sbom|cyclonedx|spdx|bom).*\.json)$'});if(!$files.Count){Gap $identity 'No supported dependency files discovered'}
+ foreach($f in $files){if($f.mode -eq '120000' -or $f.size -gt 2000000 -or $f.sha -notmatch '^[a-f0-9]{40}$'){Gap $f.path 'Skipped symlink, oversized or invalid blob';continue};try{$blob=Api "$base/git/blobs/$($f.sha)";if($blob.encoding -ne 'base64'){throw 'Unexpected blob encoding'};$content=[Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($blob.content));ParseManifest $f.path $content}catch{Gap $f.path $_.Exception.Message 'Failed'}}
+ foreach($f in @($tree.tree|Where-Object {$_.type -eq 'commit'})){Gap $f.path 'Submodule not inspected'}
+ }catch{Gap $identity $_.Exception.Message}
+ CheckDependencies
+ try{$a=@(Api "$base/security-advisories?per_page=100"|Where-Object {$_});foreach($h in $a){if(Incident ($h.summary+' '+$h.description)){Row 'Repository advisories' $identity 'Potential match' $h.summary $h.ghsa_id $h.html_url}};Row 'Repository advisories' $identity 'Information' "Reviewed $($a.Count) returned advisories";if($a.Count -ge 100){Gap $identity 'Repository advisory page limit reached'}}catch{Row 'Repository advisories' $identity 'Unavailable' $_.Exception.Message}
+ foreach($term in @('malware','compromised','"supply chain attack"')){foreach($kind in @('issue','pull-request')){try{$query='repo:'+$identity+' is:'+$kind+' in:title,body '+$term;$q=Enc $query;$r=Api "https://api.github.com/search/issues?per_page=20&q=$q";foreach($h in @($r.items|Where-Object {$_})){Row 'GitHub public research' $identity 'Research lead' $h.title '' $h.html_url};if(!$r.total_count){Row 'GitHub public research' $identity 'No known match' "No indexed results for $query"};if($r.incomplete_results -or $r.total_count -gt 20){Gap $identity "Search incomplete: $query"}}catch{Row 'GitHub public research' $identity 'Unavailable' ($_.Exception.Message+"; Query: $query")}}}
+ try{$s=Api "https://api.scorecard.dev/projects/github.com/$identity";Row 'OpenSSF Scorecard' $identity 'Information' "Score $($s.score); date $($s.date); commit $($s.commit). Posture only, not malware evidence."}catch{if($_.Exception.Response -and [int]$_.Exception.Response.StatusCode -eq 404){Row 'OpenSSF Scorecard' $identity 'Unavailable' 'No published result returned (404); not malware evidence'}else{Row 'OpenSSF Scorecard' $identity 'Failed' $_.Exception.Message}}
+ Gap $identity 'Static declared versions only; unresolved transitive dependencies, release binaries, SBOM completeness and unknown malware not fully assessed.'
+ $project=$repo
+ $script:searches=@("(`"$identity`" OR `"$project`") (malware OR malicious OR backdoor OR trojan OR compromised OR hijacked OR `"supply chain attack`" OR `"credential theft`" OR exfiltration)")
+ foreach($hit in @($script:rows | Where-Object {$_.Status -in @('Reported malicious match','Potential match') -and $_.Source -in @('OSV / OpenSSF','GitHub malware')})){
+  if($hit.Advisory -match '^[A-Za-z0-9-]{1,100}$'){$script:searches += ('"'+$hit.Advisory+'" (malware OR malicious OR compromise)')}
+ }
+ $script:searches=@($script:searches | Select-Object -Unique)
+
+}
+function OfficialRegistryUrl($eco){
+ switch($eco){'npm'{'https://registry.npmjs.org'};'PyPI'{'https://pypi.org'};'NuGet'{'https://www.nuget.org'};'Maven'{'https://repo.maven.apache.org/maven2'};'Go'{'https://proxy.golang.org'};'RubyGems'{'https://rubygems.org'};'crates.io'{'https://crates.io'};'Packagist'{'https://packagist.org'}}
+}
+function RegistryHosts($eco){
+ switch($eco){'npm'{@('registry.npmjs.org','www.npmjs.com')};'PyPI'{@('pypi.org','files.pythonhosted.org')};'NuGet'{@('api.nuget.org','www.nuget.org','nuget.org')};'Maven'{@('repo.maven.apache.org','repo1.maven.org','central.sonatype.com')};'Go'{@('proxy.golang.org','pkg.go.dev')};'RubyGems'{@('rubygems.org')};'crates.io'{@('crates.io','static.crates.io')};'Packagist'{@('packagist.org','repo.packagist.org')}}
+}
+function ValidSourceUrl($value){
+ $u=$null
+ if(![uri]::TryCreate($value,[UriKind]::Absolute,[ref]$u)){return $false}
+ return ($u.Scheme -eq 'https' -and $u.Port -eq 443 -and !$u.UserInfo -and !$u.Query -and !$u.Fragment -and $u.HostNameType -eq [UriHostNameType]::Dns)
+}
+function CheckPackageSource($eco,$name,$version,$kind,$sourceUrl){
+ $subject="$eco`:$name@$version"; $src='Package source verification'
+ if([string]::IsNullOrWhiteSpace($kind)){$kind='Not provided'}
+ $displayUrl=$sourceUrl;if([string]::IsNullOrWhiteSpace($sourceUrl)){$displayUrl='Not provided'}
+ Row $src $subject 'Information' ("Declared acquisition source: $kind; URL: $displayUrl")
+ if($kind -in @('Not provided','Unknown','Unknown / Not Provided') -or [string]::IsNullOrWhiteSpace($sourceUrl)){Row $src $subject 'Partial' 'Package acquisition source or URL not provided or unknown. Source verification incomplete; no connection to a supplied URL was made. Malware intelligence checks continue.';return}
+ if($kind -ne 'Official public registry'){if(MirrorBase $eco $sourceUrl){Row $src $subject 'Information' 'Test-only mirror endpoint configured for checksum metadata; not Department-approved for acquisition.'};Row $src $subject 'Partial' 'Source requires assessor verification of approval, ownership and provenance. Only explicitly configured mirror bases may be queried for checksum metadata.';return}
+ if(!(ValidSourceUrl $sourceUrl) -or ([uri]$sourceUrl).Host -notin @(RegistryHosts $eco)){Row $src $subject 'Partial' 'Declared official registry does not match the recognized HTTPS registry hosts. Verify source manually.';return}
+ Row $src $subject 'Information' 'Recognized registry hostname; supplied URL path and actual artifact are not verified.'
+ $n=Enc $name;$v=Enc $version;$endpoint='';$publisher='';$checksum='Not established'
+ switch($eco){
+ 'npm'{$endpoint="https://registry.npmjs.org/$n/$v"}
+ 'PyPI'{$endpoint="https://pypi.org/pypi/$n/$v/json"}
+ 'NuGet'{$n=Enc ($name.ToLowerInvariant());$endpoint="https://api.nuget.org/v3-flatcontainer/$n/index.json"}
+ 'RubyGems'{$endpoint="https://rubygems.org/api/v2/rubygems/$n/versions/$v.json"}
+ 'crates.io'{$endpoint="https://crates.io/api/v1/crates/$n/$v"}
+ }
+ if(!$endpoint){Row $src $subject 'Partial' 'Automated version metadata lookup is not implemented for this ecosystem. Verify version and publisher manually.';return}
+ try{
+  $r=Api $endpoint;$match=$false
+  switch($eco){
+   'npm'{$match=($r.name -ceq $name -and $r.version -ceq $version);$publisher=[string]$r._npmUser.name;if($r.dist.integrity -or $r.dist.shasum){$checksum='Published integrity metadata present'}}
+   'PyPI'{$match=(($r.info.name.ToLowerInvariant() -replace '[-_.]+','-') -eq ($name.ToLowerInvariant() -replace '[-_.]+','-') -and $r.info.version -ceq $version);$publisher=[string]$r.info.author;if(@($r.urls|Where-Object {$_.digests.sha256}).Count){$checksum='Published SHA-256 metadata present'}}
+   'NuGet'{$match=($version -in @($r.versions))}
+   'RubyGems'{$match=($r.name -ceq $name -and $r.version -ceq $version);$publisher=[string]$r.authors;if($r.sha){$checksum='Published checksum present'}}
+   'crates.io'{$match=($r.version.crate -ceq $name -and $r.version.num -ceq $version);$publisher=[string]$r.version.published_by.login;if($r.version.checksum){$checksum='Published checksum present'}}
+  }
+  if($match){Row $src $subject 'Registry version found' ("Exact version returned by registry metadata. Publisher/author (self-reported where applicable): $publisher; checksum: $checksum. Actual artifact integrity not verified.") '' $endpoint}else{Row $src $subject 'Partial' 'Exact identity/version not confirmed by registry response.' '' $endpoint}
+ }catch{Row $src $subject 'Unavailable' 'Registry metadata lookup failed or version unavailable. Verify manually; no malware inference.' '' $endpoint}
+}
+
+# Registry metadata only. No artifact downloads or arbitrary mirror requests.
+function NormalizeArtifactHash($value,$algorithm){
+ $length=if($algorithm -eq 'SHA-256'){32}elseif($algorithm -eq 'SHA-512'){64}else{return ''}
+ $value=([string]$value).Trim();$prefix=$algorithm.ToLowerInvariant().Replace('-','')+'-'
+ if($value.StartsWith($prefix,[StringComparison]::Ordinal)){$value=$value.Substring($prefix.Length)}
+ if($value -match ('^[0-9a-fA-F]{'+($length*2)+'}$')){return $value.ToLowerInvariant()}
+ try{$bytes=[Convert]::FromBase64String($value);if($bytes.Length -eq $length){return ([BitConverter]::ToString($bytes)).Replace('-','').ToLowerInvariant()}}catch{}
+ return ''
+}
+function CompareArtifactHash($official,$supplied,$algorithm){
+ $a=NormalizeArtifactHash $official $algorithm;$b=NormalizeArtifactHash $supplied $algorithm
+ if(!$a -or !$b){return 'Partial'};if($a -ceq $b){return 'Hash match'};return 'Hash mismatch'
+}
+# Test-only npm mirror; remove after validation. Not departmental acquisition approval.
+function ApprovedMirrorBases { @('https://registry.npmmirror.com') }
+function MirrorBase($eco,$sourceUrl){
+ if(!(ValidSourceUrl $sourceUrl)){return ''}
+ $base=$sourceUrl.TrimEnd('/')
+ if($eco -eq 'npm' -and $base -cin @(ApprovedMirrorBases)){return $base}
+ return ''
+}
+function NuGetCatalogUri($value){
+ $u=$null
+ if(![uri]::TryCreate([string]$value,[UriKind]::Absolute,[ref]$u) -or $u.Scheme -ne 'https' -or $u.Host -ne 'api.nuget.org' -or $u.Port -ne 443 -or $u.UserInfo -or $u.Query -or $u.Fragment -or $u.AbsolutePath -notmatch '^/v3/catalog0/data/[^/]+/[^/]+\.json$'){throw 'Invalid or unapproved NuGet catalog endpoint'}
+ return $u.AbsoluteUri
+}
+function NuGetCatalogHash($r,$name,$version,$endpoint){
+ if($r.id -ine $name -or $r.version -ine $version){throw 'NuGet catalog identity mismatch'}
+ $alg=switch(([string]$r.packageHashAlgorithm).ToUpperInvariant().Replace('-','')){'SHA512'{'SHA-512'};'SHA256'{'SHA-256'};default{throw 'Unsupported NuGet catalog hash algorithm'}}
+ $h=NormalizeArtifactHash $r.packageHash $alg
+ if(!$h){throw 'Invalid or missing NuGet catalog hash'}
+ [pscustomobject]@{File=($name.ToLowerInvariant()+'.'+$version.ToLowerInvariant()+'.nupkg');Algorithm=$alg;Hash=$h;Endpoint=$endpoint}
+}
+function HashLookupError($record){
+ $code='unavailable';if($record.Exception.Response){try{$code=[int]$record.Exception.Response.StatusCode}catch{}}
+ $message=([string]$record.Exception.Message) -replace '[\r\n]',' '
+ if($script:githubToken){$message=$message.Replace($script:githubToken,'[redacted]')}
+ $message=$message -replace '(?i)(github_pat_|gh[pousr]_)[A-Za-z0-9_]+','[redacted]'
+ if($message.Length -gt 500){$message=$message.Substring(0,500)}
+ return "HTTP status: $code; error: $message"
+}
+function ReputationHash($value,$algorithm){
+ $length=switch($algorithm){'SHA-1'{40};'SHA-256'{64};default{0}}
+ if($length -and ([string]$value -cmatch ('^[0-9a-fA-F]{'+$length+'}$'))){return ([string]$value).ToLowerInvariant()}
+ return ''
+}
+function AddReputationCandidate($file,$algorithm,$value,$endpoint){
+ $h=ReputationHash $value $algorithm
+ if($file -and $h){Row 'VirusTotal research candidate' $file 'Not reviewed' "$algorithm $h" '' $endpoint}
+}
+function MetadataHashes($eco,$name,$version,$base){
+ $n=Enc $name;$v=Enc $version
+ $script:hashEndpoint=$base
+ switch($eco){
+ 'npm'{
+ $endpoint="$base/$n/$v";$script:hashEndpoint=$endpoint;$r=Api $endpoint
+ if($r.name -cne $name -or $r.version -cne $version){throw 'Registry identity mismatch'}
+ $file=[IO.Path]::GetFileName(([uri]$r.dist.tarball).AbsolutePath)
+ AddReputationCandidate $file 'SHA-1' $r.dist.shasum $endpoint
+ foreach($alg in @('SHA-512','SHA-256')){
+ $prefix=$alg.ToLowerInvariant().Replace('-','')+'-'
+ $values=@(([string]$r.dist.integrity -split '\s+')|Where-Object {$_.StartsWith($prefix,[StringComparison]::Ordinal)}|ForEach-Object {NormalizeArtifactHash $_ $alg}|Where-Object {$_}|Select-Object -Unique)
+ if($file -and $values.Count -eq 1){if($alg -eq 'SHA-256'){AddReputationCandidate $file $alg $values[0] $endpoint};[pscustomobject]@{File=$file;Algorithm=$alg;Hash=$values[0];Endpoint=$endpoint}}
+ }
+ }
+ 'PyPI'{
+ $endpoint="$base/pypi/$n/$v/json";$script:hashEndpoint=$endpoint;$r=Api $endpoint
+ if(($r.info.name.ToLowerInvariant() -replace '[-_.]+','-') -ne ($name.ToLowerInvariant() -replace '[-_.]+','-') -or $r.info.version -cne $version){throw 'Registry identity mismatch'}
+ foreach($f in @($r.urls)){foreach($alg in @('SHA-512','SHA-256')){$key=$alg.ToLowerInvariant().Replace('-','');$h=NormalizeArtifactHash $f.digests.$key $alg;if($f.filename -and $h){if($alg -eq 'SHA-256'){AddReputationCandidate $f.filename $alg $h $endpoint};[pscustomobject]@{File=$f.filename;Algorithm=$alg;Hash=$h;Endpoint=$endpoint}}}}
+ }
+ 'NuGet'{
+ if($name -notmatch '^[A-Za-z0-9_.-]+$' -or $version -notmatch '^[A-Za-z0-9.+-]+$'){throw 'Invalid NuGet identity'}
+ $n=Enc $name.ToLowerInvariant();$v=Enc $version.ToLowerInvariant();$file="$n.$v.nupkg"
+ if($base -ceq 'https://api.nuget.org/v3-flatcontainer'){
+ $endpoint="https://api.nuget.org/v3/registration5-gz-semver2/$n/$v.json";$script:hashEndpoint=$endpoint
+ $registration=Api $endpoint
+ $endpoint=NuGetCatalogUri $registration.catalogEntry;$script:hashEndpoint=$endpoint
+ $catalog=Api $endpoint
+ $entry=NuGetCatalogHash $catalog $name $version $endpoint
+ if($entry.Algorithm -eq 'SHA-256'){AddReputationCandidate $entry.File $entry.Algorithm $entry.Hash $endpoint};$entry
+ }else{
+ # Approved mirror only: retain checksum sidecar support when published.
+ $endpoint="$base/$n/$v/$file.sha512";$script:hashEndpoint=$endpoint
+ if($base -cnotin @(ApprovedMirrorBases)){throw 'Unapproved NuGet mirror'}
+ $response=Invoke-WebRequest -Uri $endpoint -UseBasicParsing -MaximumRedirection 0 -TimeoutSec 25 -Headers @{'User-Agent'='ISO-Malicious-Intelligence/1.3.4'}
+ if($response.RawContentLength -gt 4096){throw 'Unexpected checksum response size'}
+ $h=NormalizeArtifactHash ([string]$response.Content) 'SHA-512';if($h){[pscustomobject]@{File=$file;Algorithm='SHA-512';Hash=$h;Endpoint=$endpoint}}
+ }
+ }
+ }
+}
+function CheckPackageIntegrity($eco,$name,$version,$filename,$algorithm,$supplied,$hashOrigin,$kind,$sourceUrl){
+ $src='Package integrity';$subject="$eco`:$name@$version"
+ $base=switch($eco){'npm'{'https://registry.npmjs.org'};'PyPI'{'https://pypi.org'};'NuGet'{'https://api.nuget.org/v3-flatcontainer'}}
+ if(!$base){Row $src $subject 'Partial' 'Official hash lookup not implemented for this ecosystem.';return}
+ try{$official=@(MetadataHashes $eco $name $version $base)}catch{Row $src $subject 'Unavailable' ('Official hash lookup failed; integrity not verified. '+(HashLookupError $_)) '' $script:hashEndpoint;return}
+ if(!$official.Count){Row $src $subject 'Partial' 'Comparable official strong hash unavailable.';return}
+ foreach($h in $official){Row $src $subject 'Information' "Official published hash: $($h.Algorithm) $($h.Hash); artifact: $($h.File)" '' $h.Endpoint}
+ $files=@($official|ForEach-Object {$_.File}|Select-Object -Unique)
+ if(!$filename -and $files.Count -eq 1){$filename=$files[0]}
+ if(!$filename -or $filename -cnotin $files){Row $src $subject 'Partial' ('Select exact artifact filename in Advanced Options. Available: '+($files -join '; '));return}
+ $official=@($official|Where-Object {$_.File -ceq $filename})
+ $mirror=MirrorBase $eco $sourceUrl
+ if($mirror -and $kind -in @('Department-approved internal registry','Third-party registry or mirror','Third-Party Registry / Mirror') -and $mirror -cne $base){
+ try{$other=@(MetadataHashes $eco $name $version $mirror|Where-Object {$_.File -ceq $filename})}catch{Row $src $subject 'Unavailable' ('Approved mirror metadata lookup failed. '+(HashLookupError $_)) '' $script:hashEndpoint;return}
+ $origin='Test-only mirror published checksum; not Department-approved'
+ }elseif($supplied){
+ $other=@(foreach($alg in @('SHA-512','SHA-256')){$h=NormalizeArtifactHash $supplied $alg;if($h){[pscustomobject]@{File=$filename;Algorithm=$alg;Hash=$h;Endpoint=''}}})
+ $origin="Manual evidence: $hashOrigin; not independently authenticated"
+ }else{Row $src $subject 'Partial' 'No independent comparison hash available. Mirror must be explicitly configured by ISO or hash supplied in Advanced Options. Actual artifact integrity unverified.';return}
+ foreach($alg in @('SHA-512','SHA-256')){
+ $a=@($official|Where-Object Algorithm -eq $alg);$b=@($other|Where-Object Algorithm -eq $alg)
+ if($a.Count -eq 1 -and $b.Count -eq 1){$result=CompareArtifactHash $a[0].Hash $b[0].Hash $alg;Row $src $subject $result "Artifact: $filename; algorithm: $alg; official: $($a[0].Hash); comparison: $($b[0].Hash); evidence: $origin; mirror endpoint: $($b[0].Endpoint). No artifact downloaded; checksum consistency only." '' $a[0].Endpoint;return}
+ }
+ Row $src $subject 'Partial' 'No common supported hash algorithm or exact artifact match; integrity unverified.'
+}
+function AssessPackage($eco,$name,$version,$kind,$sourceUrl,$filename,$algorithm,$supplied,$hashOrigin){
+ if($eco -notin @('npm','PyPI','NuGet','Maven','Go','RubyGems','crates.io','Packagist')){throw 'Select an ecosystem'}
+ Candidate $eco $name $version 'Manual package input'
+ if($script:deps.Count -ne 1){throw 'Enter a supported exact package version and name'}
+ $script:target=[pscustomobject]@{Mode='Manual package';Ecosystem=$eco;Name=$name;Version=$version;AcquisitionSource=$kind;SourceURL=$sourceUrl;UTC=[datetime]::UtcNow.ToString('o')}
+ CheckPackageSource $eco $name $version $kind $sourceUrl
+ CheckPackageIntegrity $eco $name $version $filename $algorithm $supplied $hashOrigin $kind $sourceUrl
+ CheckDependencies
+ $script:searches=@('"'+$name+'" "'+$version+'" (malware OR malicious OR compromised OR backdoor)')
+ foreach($hit in $script:rows){if($hit.Status -in @('Reported malicious match','Potential match') -and $hit.Advisory -match '^[A-Za-z0-9-]{1,100}$'){$script:searches+=('"'+$hit.Advisory+'" (malware OR malicious OR compromise)')}}
+}
+function AnnotateResults {
+ $index=@{};$batchIndex=@{}
+ foreach($d in $script:deps.Values){$index["$($d.Ecosystem):$($d.Name)@$($d.Version)"]=@($d);$key="$($d.Name)@$($d.Version)";$batchIndex[$key]=@($batchIndex[$key])+@($d)}
+ foreach($d in $script:ranges.Values){$index["$($d.Ecosystem):$($d.Name) $($d.Range)"]=@($d)}
+ foreach($r in $script:rows){
+  $ctx='Repository / source';$evidence='';$ds=@()
+  if($r.Source -in @('Coverage','Scope','Container reference')){$ctx=Context $r.Subject;$evidence=$r.Subject}
+  elseif($r.Source -in @('OSV / OpenSSF','GitHub malware')){
+   if($r.Source -eq 'GitHub malware'){foreach($key in ($r.Subject -split ', ')){if($batchIndex.ContainsKey($key)){$ds+=@($batchIndex[$key]|Where-Object {$_})}}}elseif($index.ContainsKey($r.Subject)){$ds=@($index[$r.Subject])}
+   if($ds.Count){$ctx=if(@($ds|Where-Object Context -ne 'Supplemental').Count){'Project/development or mixed'}else{'Supplemental'};$evidence=(@($ds|ForEach-Object {$_.EvidencePaths}|Select-Object -Unique) -join '; ')}
+  }
+  $r|Add-Member NoteProperty Context $ctx -Force;$r|Add-Member NoteProperty Evidence $evidence -Force
+ }
+}
+function AdvisoryUrl($id){
+ if($id -cmatch '^MAL-[0-9]{4}-[0-9]+$'){return 'https://osv.dev/vulnerability/'+$id}
+ if($id -match '^GHSA-[a-z0-9]{4}-[a-z0-9]{4}-[a-z0-9]{4}$'){return 'https://github.com/advisories/'+$id}
+ if($id -cmatch '^CVE-[0-9]{4}-[0-9]{4,}$'){return 'https://nvd.nist.gov/vuln/detail/'+$id}
+}
+function ResetData {$script:rows=New-Object 'System.Collections.Generic.List[object]';$script:deps=@{};$script:ranges=@{};$script:target=$null;$script:searches=@();$script:budget='';$script:coreBlocked='';$script:blobCache=@{}}
+function GetAssessmentSummary {
+ $rows=@($script:rows.ToArray());$limits=@($rows|Where-Object {$_.Status -in @('Partial','Unavailable','Failed','Not supported','Rate limit exceeded','Skipped')})
+ $fail=@($limits|Where-Object {$_.Status -in @('Failed','Rate limit exceeded') -or ($_.Status -eq 'Unavailable' -and $_.Detail -notmatch 'No published result returned')})
+ $expected=@($limits|Where-Object {$_.Status -ne 'Skipped' -and $_.Status -notin @('Failed','Rate limit exceeded') -and !($_.Status -eq 'Unavailable' -and $_.Detail -notmatch 'No published result returned')})
+ $project=@($expected|Where-Object Context -ne 'Supplemental').Count;$supp=@($expected|Where-Object Context -eq 'Supplemental').Count
+ "Integrity discrepancies: $(@($rows|Where-Object Status -eq 'Hash mismatch').Count) | Hash matches: $(@($rows|Where-Object Status -eq 'Hash match').Count)`r`nReported matches: $(@($rows|Where-Object Status -eq 'Reported malicious match').Count) | Potential: $(@($rows|Where-Object Status -eq 'Potential match').Count)`r`n$(if($script:target.Mode -eq 'Manual package'){'Exact package versions assessed'}else{'Exact project/development versions'}): $(@($script:deps.Values|Where-Object Context -ne 'Supplemental').Count) | Supplemental-only: $(@($script:deps.Values|Where-Object Context -eq 'Supplemental').Count) | Unresolved declarations: $($script:ranges.Count)`r`nCoverage entries (raw): project/repository $project | supplemental $supp | failed checks $($fail.Count) | skipped checks $(@($rows|Where-Object Status -eq 'Skipped').Count)"
+}
+function ConvertTo-ISOHtmlEncodedText($v){[Net.WebUtility]::HtmlEncode([string]$v)}
+function ReportTable($items,$columns){
+ $out=New-Object 'System.Collections.Generic.List[string]';$out.Add('<table><thead><tr>');foreach($c in $columns){$out.Add('<th>'+(ConvertTo-ISOHtmlEncodedText $c)+'</th>')};$out.Add('</tr></thead><tbody>')
+ foreach($item in $items){$out.Add('<tr style="background-color:'+(RowColor $item.Status)+'">');foreach($c in $columns){$v=$item.$c;if($v -is [array]){$v=$v -join '; '};$cell=ConvertTo-ISOHtmlEncodedText $v;if($c -eq 'Reference' -and $v -match '^https://[^\s]+$'){$cell='<a rel="noopener noreferrer" href="'+(ConvertTo-ISOHtmlEncodedText $v)+'">'+$cell+'</a>'};$out.Add('<td>'+$cell+'</td>')};$out.Add('</tr>')};$out.Add('</tbody></table>');$out -join "`n"
+}
+function BuildReport($report){
+ $all=@($report.Results);$cols=@('Source','Subject','Status','Detail','Advisory','Reference','UTC','DetectionReason','Context','Evidence');$depcols=@('Ecosystem','Name','Version','Context','EvidencePaths');$rangecols=@('Ecosystem','Name','Range','Context','EvidencePaths')
+ $html=@('<!doctype html><html><head><meta charset="utf-8"><title>ISO Malicious Software Intelligence</title><style>body{font:11pt Segoe UI,Arial,sans-serif;margin:32px;color:#172334}h1,h2{color:#17365a}table{border-collapse:collapse;width:100%;table-layout:auto;margin-bottom:24px}td,th{padding:7px;vertical-align:top;overflow-wrap:anywhere;border:1px solid #ccd4dd}th{background:#e8eef5;text-align:left}pre{white-space:pre-wrap;font:inherit}nav a{margin-right:16px}a{color:#174e91}</style></head><body><h1>ISO Malicious Software Intelligence</h1><p>Utility v1.3.4</p><nav><a href="#overview">Overview</a><a href="#findings">Findings</a><a href="#coverage">Coverage</a><a href="#inventory">Inventory</a><a href="#details">All results</a></nav>')
+ $html+= '<h2 id="overview">Assessment overview</h2><pre>'+(ConvertTo-ISOHtmlEncodedText ($report.Target|Out-String))+'</pre><p>'+(ConvertTo-ISOHtmlEncodedText $report.GitHubBudget)+'</p><h2>Executive summary</h2><pre>'+(ConvertTo-ISOHtmlEncodedText $report.Conclusion)+'</pre>'
+ $hits=@($all|Where-Object Status -in @('Reported malicious match','Potential match'));$html+='<h2 id="findings">Malicious software findings</h2>';if($hits.Count){$html+=ReportTable $hits $cols}else{$html+='<p>No reported or potential matches in completed checks.</p>'}
+ $html+='<p><span style="background:#FCE0E0">Security concern</span> | <span style="background:#DCFCE7">Successful check</span> | <span style="background:#F1F5F9">Information / Incomplete</span></p>'; $integrityRows=@($all|Where-Object Source -eq 'Package integrity');if($integrityRows.Count){$html+='<h2>Package integrity verification</h2>';$html+=ReportTable $integrityRows $cols}
+ $sourceRows=@($all|Where-Object Source -eq 'Package source verification');if($sourceRows.Count){$html+='<h2>Package source verification</h2>';$html+=ReportTable $sourceRows $cols}
+ $vt=@($all|Where-Object Source -eq 'Manual VirusTotal research');if($vt.Count){$html+='<h2>Manual VirusTotal reputation research (assessor-entered)</h2>';$html+=ReportTable $vt $cols}
+ $html+='<h2 id="coverage">Assessment limitations and unavailable checks</h2>';$html+=ReportTable @($all|Where-Object Status -in @('Partial','Unavailable','Failed','Not supported','Rate limit exceeded','Skipped')) $cols
+ $html+='<h2 id="inventory">Exact dependency inventory</h2>';$html+=ReportTable $report.Dependencies $depcols;$html+='<h2>Unresolved declarations</h2>';$html+=ReportTable $report.UnresolvedDeclarations $rangecols
+ $html+='<h2 id="details">Detailed assessment results (raw)</h2>';$html+=ReportTable $all $cols;$html+='<p>Partial static intelligence; no malware-free certification. Conventional vulnerabilities and unknown malware are not fully assessed.</p></body></html>';$html -join "`n"
+}
+ResetData
+if($SelfTest){if((ReputationHash ('A'*40) 'SHA-1') -cne ('a'*40) -or (ReputationHash ('b'*64) 'SHA-256') -cne ('b'*64) -or (ReputationHash ('c'*128) 'SHA-512') -or (ReputationHash 'invalid' 'SHA-1')){throw 'VirusTotal hash validation self-test failed'};ResetData;AddReputationCandidate 'test.tgz' 'SHA-1' ('a'*40) 'https://registry.npmjs.org/test/1.0.0';if($script:rows.Count -ne 1 -or $script:rows[0].Status -ne 'Not reviewed'){throw 'VirusTotal candidate self-test failed'};Write-Output 'VirusTotal manual research self-tests passed';ResetData;foreach($term in @('malware','compromised','supply chain attack')){foreach($kind in @('issue','pull-request')){Row 'GitHub public research' 'example/test' 'Unavailable' ("Skipped: assessment cancelled or time limit reached; Query: $kind $term")}};Row 'GitHub public research' 'example/test' 'Unavailable' 'GitHub API connection failed; Query: issue malware';Row 'GitHub public research' 'example/test' 'Unavailable' 'GitHub API temporarily rate limited (HTTP 429); Query: issue malware';Row 'GitHub malware' 'example/test' 'Unavailable' 'Skipped: GitHub API rate limit exceeded';AnnotateResults;$testSummary=GetAssessmentSummary;if(@($script:rows|Where-Object Status -eq 'Skipped').Count -ne 7 -or @($script:rows|Where-Object Status -eq 'Unavailable').Count -ne 1 -or @($script:rows|Where-Object Status -eq 'Rate limit exceeded').Count -ne 1 -or $testSummary -notmatch 'failed checks 2 \| skipped checks 7'){throw 'Cancellation classification self-test failed'};Write-Output 'Cancellation classification and counter self-tests passed';ResetData;if((AdvisoryUrl 'MAL-2025-6023') -ne 'https://osv.dev/vulnerability/MAL-2025-6023' -or (AdvisoryUrl 'GHSA-9x64-5r7x-2q53') -ne 'https://github.com/advisories/GHSA-9x64-5r7x-2q53' -or (AdvisoryUrl 'https://example.com')){throw 'Advisory URL self-test failed'};Write-Output 'Advisory URL self-tests passed';if((OfficialRegistryUrl 'npm') -cne 'https://registry.npmjs.org' -or (OfficialRegistryUrl 'PyPI') -cne 'https://pypi.org' -or (OfficialRegistryUrl 'NuGet') -cne 'https://www.nuget.org'){throw 'Registry URL mapping test failed'};if((MirrorBase 'npm' 'https://registry.npmmirror.com') -cne 'https://registry.npmmirror.com' -or (MirrorBase 'NuGet' 'https://registry.npmmirror.com') -or (MirrorBase 'npm' 'https://registry.npmmirror.com.example.com')){throw 'Test mirror restriction failed'};Write-Host 'Registry URL and test mirror self-tests passed';$testUri='https://api.nuget.org/v3/catalog0/data/2023.03.08.00.00.00/newtonsoft.json.13.0.3.json';$testCatalog=@{id='Newtonsoft.Json';version='13.0.3';packageHashAlgorithm='SHA512';packageHash=[Convert]::ToBase64String((New-Object byte[] 64))};$testHash=NuGetCatalogHash $testCatalog 'Newtonsoft.Json' '13.0.3' (NuGetCatalogUri $testUri);if($testHash.Hash -ne ('0'*128) -or $testHash.Algorithm -ne 'SHA-512' -or $testHash.File -ne 'newtonsoft.json.13.0.3.nupkg'){throw 'NuGet catalog self-test failed'};$rejected=$false;try{NuGetCatalogUri 'https://api.nuget.org.example.com/v3/catalog0/data/a/b.json'|Out-Null}catch{$rejected=$true};if(!$rejected){throw 'NuGet catalog endpoint self-test failed'};Write-Output 'NuGet catalog self-tests passed';if((MirrorBase 'npm' 'https://packages.example.com') -or (NormalizeArtifactHash ('sha512-'+[Convert]::ToBase64String((New-Object byte[] 64))) 'SHA-512') -ne ('0'*128)){throw 'Automatic hash normalization self-test failed'};$ha='a'*64;$hb='b'*64;if((CompareArtifactHash $ha $ha 'SHA-256') -ne 'Hash match' -or (CompareArtifactHash $ha $hb 'SHA-256') -ne 'Hash mismatch' -or (CompareArtifactHash $ha 'bad' 'SHA-256') -ne 'Partial' -or (RowColor 'Hash mismatch') -ne '#FCE0E0'){throw 'Integrity self-test failed'};Write-Output 'Package integrity self-tests passed';ParseManifest 'requirements.txt' "Example_Pkg==1.2.6`nother>=2";if(!$script:deps.ContainsKey('PyPI|example-pkg|1.2.6') -or $script:rows.Count -ne 1){throw 'Self-test failed'};ParseManifest 'package-lock.json' '{"lockfileVersion":3,"packages":{"":{"name":"root"},"node_modules/a":{"version":"1.2.6"},"node_modules/a/node_modules/@scope/b":{"version":"2.0.0"}}}';if(!$script:deps.ContainsKey('npm|a|1.2.6') -or !$script:deps.ContainsKey('npm|@scope/b|2.0.0')){throw 'npm lockfile self-test failed'};if((Incident 'A malicious peer causes memory exhaustion') -or (Incident 'A malicious attacker exploits a vulnerability') -or !(Incident 'The package was compromised') -or !(IsMal @{id='GHSA-test';aliases=@('MAL-test')})){throw 'Malware classification self-test failed'};if((RangeAllows '>=7.0' '6.9') -or !(RangeAllows '>=7.0' '8.2')){throw 'Range self-test failed'};ParseManifest 'sbom.json' '{"bomFormat":"CycloneDX","components":[{"purl":"pkg:pypi/sample@1.2.6"}]}';if(!$script:deps.ContainsKey('PyPI|sample|1.2.6')){throw 'SBOM self-test failed'};ParseManifest 'pyproject.toml' "[project]`ndependencies = ['demo==1.2.6', 'other>=2']";if(!$script:deps.ContainsKey('PyPI|demo|1.2.6')){throw 'pyproject self-test failed'};ParseManifest 'tests/fixtures/sbom.json' '{"bomFormat":"CycloneDX","components":[{"purl":"pkg:npm/fixture@1.0.0"}]}';if($script:deps['npm|fixture|1.0.0'].Context -ne 'Supplemental'){throw 'Context self-test failed'};if((RateMessage @{'X-RateLimit-Remaining'='0';'X-RateLimit-Limit'='60';'X-RateLimit-Reset'='1796427004'} 403) -notmatch 'remaining: 0/60'){throw 'Rate limit self-test failed'};if((RateMessage @{} 403) -notmatch 'not confirmed'){throw 'Forbidden self-test failed'};if((RowColor 'Reported malicious match') -ne '#FCE0E0'){throw 'Row color self-test failed'};if((GitHubAuthHeaders ([uri]'https://api.github.com/rate_limit') 'dummy').Authorization -ne 'Bearer dummy' -or (GitHubAuthHeaders ([uri]'https://api.osv.dev/v1/query') 'dummy').Count -ne 0 -or (GitHubAuthHeaders ([uri]'https://api.github.com.example.org/') 'dummy').Count -ne 0){throw 'Credential scope self-test failed'};$fixture=@{Target=[pscustomobject]@{Repository='example/test';RepositoryID=123};GitHubBudget='offline';Conclusion='Test <encoded>';Results=@([pscustomobject]@{Source='Test';Subject='<script>';Status='No known match';Detail='A & B'});Dependencies=@();UnresolvedDeclarations=@()};$html=BuildReport $fixture;if($html -notmatch '&lt;script&gt;' -or $html -notmatch '#DCFCE7' -or $html -notmatch 'example/test'){throw 'HTML report self-test failed'};if(!(ValidSourceUrl 'https://registry.npmjs.org/') -or (ValidSourceUrl 'https://user:secret@registry.npmjs.org/') -or (ValidSourceUrl 'https://registry.npmjs.org/?token=secret') -or 'registry.npmjs.org.example.org' -in @(RegistryHosts 'npm')){throw 'Source validation self-test failed'};Write-Output 'Package source validation self-tests passed';Write-Output 'Parser and malware classification self-tests passed';Write-Output 'HTML report and row color self-tests passed'  ;return}
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+[Windows.Forms.Application]::EnableVisualStyles()
+$form=New-Object Windows.Forms.Form;$form.Text='ISO Malicious Software Intelligence v1.3.4';$form.Font=New-Object Drawing.Font('Segoe UI',11);$form.Size=New-Object Drawing.Size(1350,900);$form.MinimumSize=New-Object Drawing.Size(850,650);$form.StartPosition='CenterScreen'
+$tabs=New-Object Windows.Forms.TabControl;$tabs.Dock='Fill';$form.Controls.Add($tabs)
+$tabs.Font=New-Object Drawing.Font('Segoe UI',13,[Drawing.FontStyle]::Bold)
+$tabs.Padding=New-Object Drawing.Point(20,8)
+$about=New-Object Windows.Forms.TabPage('About & Assessment Scope')
+$a=New-Object Windows.Forms.TabPage('Assessment');$b=New-Object Windows.Forms.TabPage('Results');$tabs.TabPages.AddRange(@($about,$a,$b))
+# Keep page content at the original font; only tab headers are enlarged.
+foreach($page in @($about,$a,$b)){$page.Font=$form.Font}
+$about.BackColor=[Drawing.Color]::White
+$about.Padding=New-Object Windows.Forms.Padding(18)
+$aboutPanel=New-Object Windows.Forms.Panel
+$aboutPanel.Dock='Fill';$aboutPanel.AutoScroll=$true;$about.Controls.Add($aboutPanel)
+$aboutLayout=New-Object Windows.Forms.TableLayoutPanel
+$aboutLayout.Dock='Top';$aboutLayout.AutoSize=$true;$aboutLayout.AutoSizeMode='GrowAndShrink';$aboutLayout.ColumnCount=1;$aboutLayout.RowCount=0
+[void]$aboutLayout.ColumnStyles.Add((New-Object Windows.Forms.ColumnStyle([Windows.Forms.SizeType]::Percent,100)))
+$aboutPanel.Controls.Add($aboutLayout)
+function AddAboutControl($control){
+ $index=$aboutLayout.RowCount;$aboutLayout.RowCount=$index+1
+ [void]$aboutLayout.RowStyles.Add((New-Object Windows.Forms.RowStyle([Windows.Forms.SizeType]::AutoSize)))
+ $control.Dock='Top';$aboutLayout.Controls.Add($control,0,$index)
+}
+function AddAboutLabel([string]$content,[int]$size=11,[bool]$heading=$false){
+ $label=New-Object Windows.Forms.Label
+ $label.AutoSize=$true;$label.Text=$content;$label.Margin=New-Object Windows.Forms.Padding(0,3,0,8)
+ $style=if($heading){[Drawing.FontStyle]::Bold}else{[Drawing.FontStyle]::Regular}
+ $label.Font=New-Object Drawing.Font('Segoe UI',$size,$style)
+ $label.ForeColor=if($heading){[Drawing.Color]::FromArgb(23,54,90)}else{[Drawing.Color]::FromArgb(23,35,52)}
+ $label.MaximumSize=New-Object Drawing.Size([Math]::Max(200,($aboutPanel.ClientSize.Width-24)),0)
+ AddAboutControl $label
+}
+AddAboutLabel 'ISO Malicious Software Intelligence Utility' 16 $true
+AddAboutLabel 'About & Assessment Scope | Version 1.3.4'
+AddAboutLabel '1. Purpose' 12 $true
+AddAboutLabel 'This utility assists the Information Security Office (ISO) in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.'
+AddAboutLabel 'The utility uses an intelligence-driven assessment methodology that emphasizes credible, traceable and verifiable evidence to minimize unnecessary false-positive investigations.'
+AddAboutLabel '2. Intelligence Sources' 12 $true
+AddAboutLabel 'The utility leverages multiple intelligence sources to identify reported malicious software and supporting security evidence.'
+$aboutGrid=New-Object Windows.Forms.DataGridView
+$aboutGrid.ReadOnly=$true;$aboutGrid.AllowUserToAddRows=$false;$aboutGrid.AllowUserToDeleteRows=$false;$aboutGrid.AllowUserToResizeRows=$false;$aboutGrid.RowHeadersVisible=$false
+$aboutGrid.BackgroundColor=[Drawing.Color]::White;$aboutGrid.BorderStyle='FixedSingle';$aboutGrid.AutoSizeColumnsMode='Fill';$aboutGrid.AutoSizeRowsMode='AllCells';$aboutGrid.ScrollBars='None'
+$aboutGrid.TabStop=$false;$aboutGrid.MultiSelect=$false;$aboutGrid.DefaultCellStyle.SelectionBackColor=[Drawing.Color]::White;$aboutGrid.DefaultCellStyle.SelectionForeColor=[Drawing.Color]::FromArgb(23,35,52)
+$aboutGrid.DefaultCellStyle.WrapMode='True';$aboutGrid.DefaultCellStyle.Alignment='TopLeft';$aboutGrid.DefaultCellStyle.Padding=New-Object Windows.Forms.Padding(6)
+$aboutGrid.ColumnHeadersDefaultCellStyle.WrapMode='True';$aboutGrid.ColumnHeadersHeightSizeMode='AutoSize';$aboutGrid.EnableHeadersVisualStyles=$false
+$aboutGrid.ColumnHeadersDefaultCellStyle.BackColor=[Drawing.Color]::FromArgb(232,239,247);$aboutGrid.ColumnHeadersDefaultCellStyle.ForeColor=[Drawing.Color]::FromArgb(23,54,90)
+$aboutGrid.ColumnHeadersDefaultCellStyle.Font=New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold)
+foreach($spec in @(@('Source','Intelligence source',28),@('Method','Method',18),@('Description','How it is leveraged',54))){
+ $column=New-Object Windows.Forms.DataGridViewTextBoxColumn;$column.Name=$spec[0];$column.HeaderText=$spec[1];$column.FillWeight=$spec[2];$column.SortMode='NotSortable';[void]$aboutGrid.Columns.Add($column)
+}
+[void]$aboutGrid.Rows.Add('OSV (Open Source Vulnerabilities)','Automated','Queries package names and versions to identify known malware advisories and reported compromise incidents.')
+[void]$aboutGrid.Rows.Add('OpenSSF Malicious Packages','Automated via OSV','Identifies documented malicious packages through MAL advisory records.')
+[void]$aboutGrid.Rows.Add('GitHub Advisory Database','Automated','Queries malware-specific advisories associated with package names and versions.')
+[void]$aboutGrid.Rows.Add('GitHub Repository Security Advisories','Automated','Reviews published repository advisories for reported malicious activity or compromise.')
+[void]$aboutGrid.Rows.Add('GitHub Issues and Pull Requests','Automated','Searches public repository discussions for malware, compromise and supply chain attack indicators. Results are treated as research leads.')
+[void]$aboutGrid.Rows.Add('OpenSSF Scorecard','Automated','Retrieves repository security posture information to support supply chain risk evaluation. Not direct malware evidence.')
+[void]$aboutGrid.Rows.Add('GitHub Repository Metadata','Automated','Retrieves repository identity, commit information and reported signature verification status.')
+[void]$aboutGrid.Rows.Add('Official Package Registries','Automated','Verifies package version availability, published metadata and available checksums.')
+[void]$aboutGrid.Rows.Add('Package Integrity Evidence','Hybrid','Compares official checksums against available mirror metadata or assessor-supplied hashes to identify integrity discrepancies.')
+[void]$aboutGrid.Rows.Add('Google Search','Manual','Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents.')
+[void]$aboutGrid.Rows.Add('VirusTotal','Manual','Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation.')
+AddAboutControl $aboutGrid
+AddAboutLabel 'Intelligence sources may reference the same underlying incident. Findings should be validated for accuracy, applicability and relevance before determining that software is malicious.'
+AddAboutLabel '3. Security by Design and Limitations' 12 $true
+AddAboutLabel 'The utility does not clone repositories, install packages, compile or execute third-party code, or upload files to VirusTotal.'
+AddAboutLabel 'It focuses on known malicious software intelligence rather than heuristic-based malware detection. Previously unknown malware, unresolved dependencies and uninspected binaries may not be detected.'
+AddAboutLabel 'The absence of known malicious intelligence does not establish that software is malware-free or approved for departmental use.' 11 $true
+AddAboutLabel 'This utility supplements, rather than replaces, existing departmental security assessment and approval processes.'
+# Explicit row height prevents TableLayoutPanel AutoSize from clipping the grid.
+$aboutGridRow=$aboutLayout.GetRow($aboutGrid)
+$aboutLayout.RowStyles[$aboutGridRow].SizeType=[Windows.Forms.SizeType]::Absolute
+$script:resizingAbout=$false
+function ResizeAboutContent {
+ if($script:resizingAbout -or !$about.Visible){return}
+ $script:resizingAbout=$true
+ try {
+  $width=[Math]::Max(200,($aboutPanel.ClientSize.Width-[Windows.Forms.SystemInformation]::VerticalScrollBarWidth-8))
+  foreach($control in $aboutLayout.Controls){if($control -is [Windows.Forms.Label]){$control.MaximumSize=New-Object Drawing.Size($width,0)}}
+  $aboutLayout.PerformLayout()
+  $aboutGrid.AutoResizeColumnHeadersHeight()
+  $aboutGrid.AutoResizeRows([Windows.Forms.DataGridViewAutoSizeRowsMode]::AllCells)
+  $height=$aboutGrid.ColumnHeadersHeight+8
+  foreach($gridRow in $aboutGrid.Rows){$height+=$gridRow.Height}
+  $aboutLayout.RowStyles[$aboutGridRow].Height=$height+$aboutGrid.Margin.Vertical
+  $aboutGrid.Height=$height
+  $aboutLayout.PerformLayout()
+  $aboutGrid.ClearSelection()
+ } finally {$script:resizingAbout=$false}
+}
+$aboutGrid.Add_SelectionChanged({if($aboutGrid.SelectedCells.Count -gt 0){$aboutGrid.ClearSelection()}})
+$aboutPanel.Add_Resize({ResizeAboutContent})
+$aboutGrid.Add_ColumnWidthChanged({ResizeAboutContent})
+$about.Add_VisibleChanged({if($about.Visible){ResizeAboutContent}})
+$tabs.Add_SelectedIndexChanged({if($tabs.SelectedTab -eq $about){ResizeAboutContent}})
+$form.Add_Shown({ResizeAboutContent})
+$tabs.SelectedTab=$a
+$p=New-Object Windows.Forms.FlowLayoutPanel;$p.Dock='Fill';$p.FlowDirection='TopDown';$p.WrapContents=$false;$p.AutoScroll=$true;$p.Padding=New-Object Windows.Forms.Padding(15);$a.Controls.Add($p)
+function Label($parent,$text){$l=New-Object Windows.Forms.Label;$l.AutoSize=$true;$l.Text=$text;$parent.Controls.Add($l)}
+function TextBox($parent,$width=850){$t=New-Object Windows.Forms.TextBox;$t.Width=$width;$parent.Controls.Add($t);$t}
+function Button($parent,$text){$x=New-Object Windows.Forms.Button;$x.AutoSize=$true;$x.Text=$text;$parent.Controls.Add($x);$x}
+Label $p 'Assessment mode';$mode=New-Object Windows.Forms.ComboBox;$mode.DropDownStyle='DropDownList';$mode.Width=440;$mode.Items.AddRange(@('GitHub Repository Assessment','Individual Package Assessment'));$mode.SelectedIndex=0;$mode.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$p.Controls.Add($mode)
+Label $p 'Public GitHub repository URL';$url=TextBox $p;Label $p 'Branch / tag / commit (optional)';$ref=TextBox $p
+Label $p 'Individual package ecosystem';$eco=New-Object Windows.Forms.ComboBox;$eco.DropDownStyle='DropDownList';$eco.Items.AddRange(@('npm','PyPI','NuGet','Maven','Go','RubyGems','crates.io','Packagist'));$eco.SelectedIndex=0;$eco.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$p.Controls.Add($eco)
+Label $p 'Individual package name';$pkg=TextBox $p;Label $p 'Exact package version';$ver=TextBox $p
+Label $p 'Package acquisition source (confirm intended source)';$acq=New-Object Windows.Forms.ComboBox;$acq.DropDownStyle='DropDownList';$acq.Width=440;$acq.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$acq.Items.AddRange(@('Official Public Registry','Third-Party Registry / Mirror','Unknown / Not Provided'));$acq.SelectedIndex=0;$p.Controls.Add($acq)
+Label $p 'Source URL (optional; HTTPS; no credentials or query strings)';$sourceUrl=TextBox $p
+function UpdateOfficialSourceUrl {
+ $sourceUrl.ReadOnly=($acq.Text -eq 'Official public registry')
+ if($sourceUrl.ReadOnly){$sourceUrl.Text=[string](OfficialRegistryUrl $eco.Text)}
+}
+$acq.Add_SelectedIndexChanged({$sourceUrl.Clear();UpdateOfficialSourceUrl})
+$eco.Add_SelectedIndexChanged({UpdateOfficialSourceUrl})
+UpdateOfficialSourceUrl
+$advancedToggle=New-Object Windows.Forms.CheckBox;$advancedToggle.Text='Show Advanced Options (optional artifact evidence)';$advancedToggle.AutoSize=$true;$p.Controls.Add($advancedToggle)
+$advanced=New-Object Windows.Forms.FlowLayoutPanel;$advanced.FlowDirection='TopDown';$advanced.WrapContents=$false;$advanced.AutoSize=$true;$advanced.AutoSizeMode='GrowAndShrink';$p.Controls.Add($advanced)
+Label $advanced 'Artifact filename (optional; exact distribution filename)';$artifact=TextBox $advanced
+Label $advanced 'Hash algorithm (automatically detected)';$hashAlg=New-Object Windows.Forms.ComboBox;$hashAlg.DropDownStyle='DropDownList';$hashAlg.Items.AddRange(@('Automatic'));$hashAlg.SelectedIndex=0;$hashAlg.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$advanced.Controls.Add($hashAlg)
+Label $advanced 'Hash evidence origin';$hashOrigin=New-Object Windows.Forms.ComboBox;$hashOrigin.DropDownStyle='DropDownList';$hashOrigin.Width=440;$hashOrigin.Items.AddRange(@('Not established','Mirror published checksum','Development team computed artifact hash'));$hashOrigin.SelectedIndex=0;$hashOrigin.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$advanced.Controls.Add($hashOrigin)
+Label $advanced 'Mirror or artifact hash (optional; hex or base64)';$hashValue=TextBox $advanced
+$advanced.Visible=$false;$advancedToggle.Add_CheckedChanged({$advanced.Visible=$advancedToggle.Checked})
+$artifact.Enabled=$false;$hashAlg.Enabled=$false;$hashOrigin.Enabled=$false;$hashValue.Enabled=$false
+$acq.Enabled=$false;$sourceUrl.Enabled=$false
+$eco.Enabled=$false;$pkg.Enabled=$false;$ver.Enabled=$false;$mode.Add_SelectedIndexChanged({$manualMode=$mode.SelectedIndex -eq 1;$eco.Enabled=$manualMode;$pkg.Enabled=$manualMode;$ver.Enabled=$manualMode;$acq.Enabled=$manualMode;$sourceUrl.Enabled=$manualMode;$artifact.Enabled=$manualMode;$hashAlg.Enabled=$manualMode;$hashOrigin.Enabled=$manualMode;$hashValue.Enabled=$manualMode;$url.Enabled=!$manualMode;$ref.Enabled=!$manualMode})
+Label $p 'Read-only API inspection. No cloning, builds, package managers or Veracode credentials.'
+Label $p 'Public identifiers are sent to GitHub, OSV and OpenSSF. No malware-free certification.'
+Label $p 'GitHub API authentication (optional)'
+$auth=New-Object Windows.Forms.CheckBox;$auth.Text='Use GitHub Personal Access Token (session only)';$auth.AutoSize=$true;$p.Controls.Add($auth)
+$pat=TextBox $p 650;$pat.UseSystemPasswordChar=$true;$pat.Enabled=$false
+$auth.Add_CheckedChanged({$pat.Enabled=$auth.Checked;if(!$auth.Checked){$pat.Clear();$script:githubToken=''};$script:coreBlocked='';$script:blobCache=@{}})
+function SetGitHubCredential {
+ $script:githubToken='';$script:coreBlocked='';$script:blobCache=@{}
+ if($auth.Checked){$value=$pat.Text.Trim();if($value -notmatch '^(github_pat_|ghp_)[A-Za-z0-9_]+$'){throw 'Enter a valid GitHub PAT in the masked field.'};$script:githubToken=$value}
+}
+$test=Button $p 'Test GitHub Connection'
+$test.Add_Click({$test.Enabled=$false;$form.UseWaitCursor=$true;try{SetGitHubCredential;if($script:githubToken){$null=Api 'https://api.github.com/user'};CheckGitHubBudget;[void][Windows.Forms.MessageBox]::Show($script:budget,'GitHub connection successful')}catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message,'GitHub connection test')}finally{$script:githubToken='';$test.Enabled=$true;$form.UseWaitCursor=$false}})
+$form.Add_FormClosed({$script:githubToken='';$pat.Clear();$script:blobCache=@{}})
+$run=Button $p 'Run Intelligence Assessment';$status=New-Object Windows.Forms.Label;$status.AutoSize=$true;$p.Controls.Add($status)
+$progress=New-Object Windows.Forms.ProgressBar;$progress.Width=440;$progress.Height=22;$progress.Style='Marquee';$progress.MarqueeAnimationSpeed=35;$progress.Visible=$false;$p.Controls.Add($progress)
+$layout=New-Object Windows.Forms.TableLayoutPanel;$layout.Dock='Fill';$layout.RowCount=2;$layout.ColumnCount=1;[void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',48)));[void]$layout.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',52)));$b.Controls.Add($layout)
+$grid=New-Object Windows.Forms.DataGridView;$grid.Dock='Fill';$grid.ReadOnly=$true;$grid.AllowUserToAddRows=$false;$grid.AutoSizeColumnsMode='None';$grid.ColumnHeadersDefaultCellStyle.Font=New-Object Drawing.Font('Segoe UI',11,[Drawing.FontStyle]::Bold);$grid.ColumnHeadersHeightSizeMode='AutoSize';$grid.ColumnHeadersDefaultCellStyle.Padding=New-Object Windows.Forms.Padding(4,6,4,6);$grid.ColumnHeadersDefaultCellStyle.WrapMode='True';$grid.AutoSizeRowsMode='DisplayedCells';$grid.RowTemplate.Height=48;$grid.DefaultCellStyle.WrapMode='True';$gridPanel=New-Object Windows.Forms.TableLayoutPanel;$gridPanel.Dock='Fill';$gridPanel.RowCount=2;$gridPanel.ColumnCount=1;[void]$gridPanel.RowStyles.Add((New-Object Windows.Forms.RowStyle('AutoSize')));[void]$gridPanel.RowStyles.Add((New-Object Windows.Forms.RowStyle('Percent',100)));$layout.Controls.Add($gridPanel,0,0)
+$legend=New-Object Windows.Forms.FlowLayoutPanel;$legend.Dock='Fill';$legend.AutoSize=$true;$legend.WrapContents=$true
+foreach($entry in @(@('Reported malicious match','Security concern'),@('No known match','Successful check'),@('Partial','Information / Incomplete'))){$chip=New-Object Windows.Forms.Label;$chip.AutoSize=$true;$chip.Padding=New-Object Windows.Forms.Padding(6);$chip.BackColor=[Drawing.ColorTranslator]::FromHtml((RowColor $entry[0]));$chip.ForeColor=[Drawing.Color]::Black;$chip.Text=$entry[1];$legend.Controls.Add($chip)}
+$gridPanel.Controls.Add($legend,0,0);$gridPanel.Controls.Add($grid,0,1)
+$m=New-Object Windows.Forms.FlowLayoutPanel;$m.Dock='Fill';$m.FlowDirection='TopDown';$m.WrapContents=$false;$m.AutoScroll=$true;$layout.Controls.Add($m,0,1)
+$filter=New-Object Windows.Forms.ComboBox;$filter.DropDownStyle='DropDownList';$filter.Width=400;$filter.Items.AddRange(@('All results','Security concerns','Coverage and failures','Research and information'));$filter.SelectedIndex=0;$m.Controls.Add($filter)
+$grid.Add_CellFormatting({param($sender,$e) if($e.RowIndex -ge 0 -and $sender.Columns[$e.ColumnIndex].Name -eq 'Detail' -and $e.Value -is [string]){$e.Value=$e.Value -replace '([0-9a-fA-F]{32})(?=[0-9a-fA-F]{16})',('$1'+"`r`n");$e.FormattingApplied=$true}})
+$script:resultSortColumn=$null
+$script:resultSortDescending=$false
+function RefreshGrid {$list=New-Object System.Collections.ArrayList;foreach($r in $script:displayRows){$mal=$r.Status -in @('Reported malicious match','Potential match','Hash mismatch');$cov=$r.Source -eq 'Coverage' -or $r.Status -in @('Partial','Not supported','Unavailable','Failed','Rate limit exceeded','Skipped');if($filter.SelectedIndex -eq 0 -or ($filter.SelectedIndex -eq 1 -and $mal) -or ($filter.SelectedIndex -eq 2 -and $cov) -or ($filter.SelectedIndex -eq 3 -and !$mal -and !$cov)){[void]$list.Add($r)}};if($script:resultSortColumn){$sortProperty=$script:resultSortColumn;$sorted=@($list | Sort-Object -Property $sortProperty -Descending:$script:resultSortDescending);$list=New-Object System.Collections.ArrayList;foreach($row in $sorted){[void]$list.Add($row)}};$grid.DataSource=$null;$grid.DataSource=$list;$widths=@{Source=170;Subject=260;Status=220;Detail=480;Advisory=170;Reference=280;UTC=220;DetectionReason=300;Context=200;Evidence=300};foreach($column in $grid.Columns){if($widths.ContainsKey($column.Name)){$column.Width=$widths[$column.Name]};$column.SortMode=[Windows.Forms.DataGridViewColumnSortMode]::Programmatic;if($column.Name -eq $script:resultSortColumn){$column.HeaderCell.SortGlyphDirection=if($script:resultSortDescending){[Windows.Forms.SortOrder]::Descending}else{[Windows.Forms.SortOrder]::Ascending}}}}
+$grid.Add_ColumnHeaderMouseClick({param($sender,$e) if($e.ColumnIndex -lt 0 -or $e.Button -ne [Windows.Forms.MouseButtons]::Left -or $script:busy){return};$name=$sender.Columns[$e.ColumnIndex].Name;if($script:resultSortColumn -eq $name){$script:resultSortDescending=!$script:resultSortDescending}else{$script:resultSortColumn=$name;$script:resultSortDescending=$false};RefreshGrid})
+$grid.Add_CellFormatting({param($sender,$e)
+ if($e.RowIndex -ge 0 -and $e.RowIndex -lt $sender.Rows.Count){$item=$sender.Rows[$e.RowIndex].DataBoundItem;if($item){$color=[Drawing.ColorTranslator]::FromHtml((RowColor $item.Status));$e.CellStyle.BackColor=$color;$e.CellStyle.SelectionBackColor=$color;$e.CellStyle.ForeColor=[Drawing.Color]::Black; $e.CellStyle.SelectionForeColor=[Drawing.Color]::Black;if($sender.Columns[$e.ColumnIndex].Name -eq 'Advisory' -and (AdvisoryUrl $item.Advisory)){$e.CellStyle.ForeColor=[Drawing.Color]::Navy;$e.CellStyle.SelectionForeColor=[Drawing.Color]::Navy;$e.CellStyle.Font=$script:advisoryFont}}}
+})
+$script:advisoryFont=New-Object Drawing.Font($grid.Font,[Drawing.FontStyle]::Underline)
+$grid.Add_CellContentClick({param($sender,$e) if($e.RowIndex -ge 0 -and $e.ColumnIndex -ge 0 -and $sender.Columns[$e.ColumnIndex].Name -eq 'Advisory'){$item=$sender.Rows[$e.RowIndex].DataBoundItem;$link=AdvisoryUrl $item.Advisory;if($link){try{Start-Process $link}catch{[void][Windows.Forms.MessageBox]::Show('Unable to open advisory in browser.')}}}})
+$filter.Add_SelectedIndexChanged({RefreshGrid})
+$summary=New-Object Windows.Forms.Label;$summary.AutoSize=$true;$summary.Font=New-Object Drawing.Font('Segoe UI',12,[Drawing.FontStyle]::Bold);$summary.MaximumSize=New-Object Drawing.Size(1100,0);$m.Controls.Add($summary)
+Label $m 'Manual Google research (opens default browser; no automatic scraping)';$research=New-Object Windows.Forms.FlowLayoutPanel;$research.Width=950;$research.Height=0;$research.Visible=$false;$research.AutoScroll=$true;$research.FlowDirection='TopDown';$research.WrapContents=$false;$m.Controls.Add($research)
+$script:reviewChecks=@()
+function ShowSearches {
+ $research.Controls.Clear();$script:reviewChecks=@()
+ foreach($q in $script:searches){
+  $line=New-Object Windows.Forms.FlowLayoutPanel;$line.Width=910;$line.AutoSize=$true;$line.AutoSizeMode='GrowAndShrink';$line.Margin=New-Object Windows.Forms.Padding(0);$line.WrapContents=$false
+  $check=New-Object Windows.Forms.CheckBox;$check.Text='Reviewed';$check.AutoSize=$true;$check.Width=125;$check.Tag=$q;$line.Controls.Add($check);$script:reviewChecks+= $check
+  $link=New-Object Windows.Forms.LinkLabel;$link.Text=if($q -match '^"(?:GHSA|MAL)-'){'Search advisory intelligence'}else{'Open comprehensive Google search'};$link.AccessibleDescription=$q;$link.Tag=$q;$link.AutoSize=$true;$line.Controls.Add($link)
+  $link.Add_LinkClicked({param($sender,$eventArgs) Start-Process ('https://www.google.com/search?q='+(Enc $sender.Tag))})
+  $research.Controls.Add($line)
+ }
+ $research.PerformLayout()
+ $height=0;foreach($line in $research.Controls){$height+=$line.GetPreferredSize([Drawing.Size]::Empty).Height+$line.Margin.Vertical}
+ $research.Height=[Math]::Min(120,$height)
+ $research.Visible=($research.Controls.Count -gt 0)
+}
+
+Label $m 'Manual VirusTotal research (public software hashes only; no file uploads)'
+$vtPanel=New-Object Windows.Forms.FlowLayoutPanel;$vtPanel.Width=950;$vtPanel.Height=180;$vtPanel.AutoScroll=$true;$vtPanel.FlowDirection='TopDown';$vtPanel.WrapContents=$false;$vtPanel.Visible=$false;$m.Controls.Add($vtPanel)
+$script:vtReviews=@()
+function VirusTotalUnavailableReason($target,$rows){
+ if(!$target){return 'Assessment target was not verified. VirusTotal research was not performed.'}
+ if($target.Mode -ne 'Manual package'){return 'Manual VirusTotal hash research is supported only for Individual Package Assessments.'}
+ $integrity=@($rows|Where-Object Source -eq 'Package integrity')
+ if(@($integrity|Where-Object {$_.Detail -match '^Official published hash: SHA-512 '}).Count){return 'No compatible published hash available. The official registry publishes SHA-512, which VirusTotal file hash lookup does not support. A compatible hash cannot be generated without the original artifact. No package was downloaded. Review any additional integrity coverage limitations in the results.'}
+ if(@($integrity|Where-Object {$_.Status -in @('Unavailable','Failed','Rate limit exceeded')}).Count){return 'Hash retrieval was unsuccessful. Review the assessment results for details. VirusTotal research was not performed.'}
+ if(@($integrity|Where-Object {$_.Detail -match 'not implemented'}).Count){return 'Published hash retrieval is not implemented for this ecosystem. VirusTotal research was not performed.'}
+ return 'No compatible published checksum was retrieved for this package. Review assessment coverage and any skipped checks. VirusTotal research was not performed.'
+}
+function ShowVirusTotal {
+ foreach($control in @($vtPanel.Controls)){$control.Dispose()};$vtPanel.Controls.Clear();$script:vtReviews=@();$vtPanel.Visible=$true
+ $vtPanel.Height=180
+ $candidates=@($script:rows|Where-Object Source -eq 'VirusTotal research candidate')
+ if(!$script:target -or $script:target.Mode -ne 'Manual package'){$candidates=@()}
+ foreach($candidate in $candidates){
+  $parts=$candidate.Detail -split ' ',2;$hash=ReputationHash $parts[1] $parts[0];if(!$hash){continue}
+  Label $vtPanel ($candidate.Subject+' | '+$candidate.Reference)
+  $hashBox=TextBox $vtPanel;$hashBox.ReadOnly=$true;$hashBox.Width=850;$hashBox.Text=$hash
+  $copy=Button $vtPanel 'Copy hash';$copy.Tag=$hash;$copy.Add_Click({param($sender,$e) try{[Windows.Forms.Clipboard]::SetText([string]$sender.Tag)}catch{[void][Windows.Forms.MessageBox]::Show('Unable to copy hash. Select and copy it manually.')}})
+  $open=Button $vtPanel 'Open VirusTotal';$open.Add_Click({if([Windows.Forms.MessageBox]::Show('Use only approved public software hashes. Do not upload files. Continue to VirusTotal?','External research','YesNo') -eq 'Yes'){Start-Process 'https://www.virustotal.com/gui/home/search'}})
+  $choice=New-Object Windows.Forms.ComboBox;$choice.DropDownStyle='DropDownList';$choice.Width=400;$choice.Items.AddRange(@('Not performed','No known detections','Suspicious detections','Hash not found','Inconclusive'));$choice.SelectedIndex=0;$vtPanel.Controls.Add($choice)
+  $memo=TextBox $vtPanel;$memo.Width=850;$memo.Multiline=$true;$memo.Height=55
+  $script:vtReviews+= [pscustomobject]@{Candidate=$candidate;Choice=$choice;Notes=$memo}
+ }
+ if(!$script:vtReviews.Count){
+  $message=New-Object Windows.Forms.Label;$message.AutoSize=$true;$message.MaximumSize=New-Object Drawing.Size(880,0);$message.Text='Not performed - '+(VirusTotalUnavailableReason $script:target $script:rows);$vtPanel.Controls.Add($message)
+  $vtPanel.Height=[Math]::Max(60,($message.GetPreferredSize([Drawing.Size]::Empty).Height+20))
+ }
+ $vtPanel.PerformLayout()
+}
+function VirusTotalReviewRows {
+ foreach($item in $script:vtReviews){$c=$item.Candidate;[pscustomobject]@{Source='Manual VirusTotal research';Subject=$c.Subject;Status=$item.Choice.Text;Detail=($c.Detail+'; Assessor notes: '+$item.Notes.Text);Advisory='';Reference='https://www.virustotal.com/gui/home/search';UTC=[datetime]::UtcNow.ToString('o');DetectionReason='Assessor-entered; not independently verified';Context='Public package metadata';Evidence=$c.Reference}}
+ if(!$script:vtReviews.Count){[pscustomobject]@{Source='Manual VirusTotal research';Subject=$script:target.Name;Status='Not performed';Detail=(VirusTotalUnavailableReason $script:target $script:rows);Advisory='';Reference='';UTC=[datetime]::UtcNow.ToString('o');DetectionReason='Manual research not performed';Context='Public package metadata';Evidence=''}}
+}
+Label $m 'Manual Research Outcome' 
+$outcome=New-Object Windows.Forms.ComboBox;$outcome.DropDownStyle='DropDownList';$outcome.Width=400;$outcome.Items.AddRange(@('Not performed','No relevant activity identified','Potential activity identified','Confirmed activity identified','Inconclusive'));$outcome.SelectedIndex=0;$outcome.Margin=New-Object Windows.Forms.Padding(3,3,3,9);$m.Controls.Add($outcome)
+Label $m 'Evidence URLs and assessor notes';$notes=TextBox $m;$notes.Multiline=$true;$notes.Height=80;$export=Button $m 'Export HTML / CSV / JSON'
+
+$script:busy=$false
+$script:worker=$null
+$script:workerHandle=$null
+$script:progressState=[hashtable]::Synchronized(@{Stage='Preparing assessment';Cancel=$false})
+$script:watch=New-Object Diagnostics.Stopwatch
+$timer=New-Object Windows.Forms.Timer;$timer.Interval=200
+$engineText=(Get-Content -LiteralPath $PSCommandPath -Raw) -replace "`r`n","`n"
+$engineText=$engineText.Substring(0,$engineText.IndexOf("`nResetData`n"))
+$workerCode=$engineText+@'
+
+ResetData
+$script:progressState=$sharedProgress
+$script:githubToken=$inputToken
+try{if($manualInput){AssessPackage $inputEco $inputName $inputVersion $inputKind $inputSourceUrl $inputFilename $inputAlgorithm $inputHash $inputHashOrigin}else{Assess $inputUrl $inputRef}}catch{Gap 'Assessment' $_.Exception.Message}finally{$script:githubToken='';$inputToken='';$script:blobCache=@{}}
+AnnotateResults
+[pscustomobject]@{Rows=$script:rows;Deps=$script:deps;Ranges=$script:ranges;Target=$script:target;Searches=$script:searches;Budget=$script:budget}
+'@
+function FinishAssessment {
+$script:githubToken='';$script:blobCache=@{};$list=New-Object System.Collections.ArrayList;foreach($r in @($script:rows|Where-Object { $_.Source -ne 'Coverage' -and $_.Status -notin @('Unavailable','Failed','Rate limit exceeded','Skipped','Not supported','Partial') }|Sort-Object @{Expression={switch($_.Status){'Hash mismatch'{0};'Reported malicious match'{0};'Potential match'{1};'Research lead'{2};default{3}}}})){[void]$list.Add($r)};foreach($g in @($script:rows|Where-Object {$_.Source -eq 'Coverage' -or $_.Status -in @('Unavailable','Failed','Rate limit exceeded','Skipped','Not supported','Partial')}|Group-Object Source,Subject,Status,Context)){[void]$list.Add([pscustomobject]@{Source=$g.Group[0].Source;Subject=$g.Group[0].Subject;Status=$g.Group[0].Status;Detail=(($g.Group.Detail|Group-Object|ForEach-Object {"$($_.Name) (x$($_.Count))"}) -join '; ');Advisory='';Reference='';UTC=$g.Group[0].UTC;DetectionReason='';Context=$g.Group[0].Context;Evidence=$g.Group[0].Evidence})};$script:displayRows=@($list.ToArray());RefreshGrid;ShowSearches;ShowVirusTotal;$summary.Text=GetAssessmentSummary;$conclusion=if(@($script:rows|Where-Object Status -eq 'Hash mismatch').Count){'Package integrity discrepancy detected - investigation required'}elseif($script:progressState.Cancel){'Inconclusive - assessment interrupted; review partial results'}elseif(!$script:target){$(if(@($script:rows|Where-Object Status -eq 'Rate limit exceeded').Count){'Inconclusive - GitHub API rate limit exceeded'}else{'Inconclusive - target not verified'})}elseif(@($script:rows|Where-Object {$_.Status -eq 'Reported malicious match' -and $_.Context -ne 'Supplemental'}).Count){'Reported malicious match - investigate'}elseif(@($script:rows|Where-Object {$_.Status -in @('Potential match','Reported malicious match')}).Count){'Potential match - review'}elseif($script:target.Mode -eq 'Manual package' -and !@($script:rows|Where-Object {$_.Status -in @('Partial','Unavailable','Failed','Not supported','Rate limit exceeded','Skipped')}).Count){'No known malicious matches identified for the assessed package version'}else{'No known matches in completed checks - coverage limited'};$summary.Text=$conclusion+"`r`n"+$summary.Text;$status.Text='Assessment ended. Review results and coverage. '+$script:budget;$tabs.SelectedTab=$b
+}
+function RestoreAssessmentUI {
+ $timer.Stop();$script:watch.Stop();$progress.Visible=$false;$run.Text='Run Intelligence Assessment';$run.Enabled=$true;$test.Enabled=$true;$export.Enabled=$true;$mode.Enabled=$true;$auth.Enabled=$true;$pat.Enabled=$auth.Checked;$manualMode=$mode.SelectedIndex -eq 1;$eco.Enabled=$manualMode;$pkg.Enabled=$manualMode;$ver.Enabled=$manualMode;$acq.Enabled=$manualMode;$sourceUrl.Enabled=$manualMode;$artifact.Enabled=$manualMode;$hashAlg.Enabled=$manualMode;$hashOrigin.Enabled=$manualMode;$hashValue.Enabled=$manualMode;$url.Enabled=!$manualMode;$ref.Enabled=!$manualMode;$form.UseWaitCursor=$false;$script:busy=$false
+ if($script:worker){$script:worker.Dispose();$script:worker=$null};$script:workerHandle=$null;if($script:workerRunspace){$script:workerRunspace.Dispose();$script:workerRunspace=$null}
+}
+$form.Add_FormClosing({param($sender,$e) if($script:busy){$e.Cancel=$true;$script:progressState.Cancel=$true;$run.Enabled=$false;$run.Text='Cancelling...'}})
+$timer.Add_Tick({
+ if($script:watch.Elapsed.TotalMinutes -ge 5){$script:progressState.Cancel=$true;$run.Enabled=$false;$run.Text='Cancelling (time limit)...'}; $status.Text='Running - '+$script:progressState.Stage+' | '+$script:watch.Elapsed.ToString('hh\:mm\:ss')
+ if($script:workerHandle -and $script:workerHandle.IsCompleted){
+  $timer.Stop()
+  try{$result=@($script:worker.EndInvoke($script:workerHandle))[-1];if(!$result -or !$result.PSObject.Properties['Rows']){throw 'Assessment worker returned no results'};$script:rows=$result.Rows;$script:deps=$result.Deps;$script:ranges=$result.Ranges;$script:target=$result.Target;$script:searches=$result.Searches;$script:budget=$result.Budget;if($script:progressState.Cancel){Gap 'Assessment' 'Skipped: cancelled or five-minute time limit reached; partial results only'};FinishAssessment}catch{Gap 'Assessment' $_.Exception.Message 'Failed';$script:target=$null;FinishAssessment}finally{RestoreAssessmentUI}
+ }
+})
+$run.Add_Click({
+ if($script:busy){$script:progressState.Cancel=$true;$run.Enabled=$false;$run.Text='Cancelling...';return};if($mode.SelectedIndex -eq 1 -and $sourceUrl.Text.Trim() -and !(ValidSourceUrl $sourceUrl.Text.Trim())){[void][Windows.Forms.MessageBox]::Show('If provided, enter a valid HTTPS source URL without credentials, query or fragment.');return};ResetData;$script:busy=$true;$run.Enabled=$true;$test.Enabled=$false;$export.Enabled=$false;$mode.Enabled=$false;$auth.Enabled=$false;$pat.Enabled=$false;$eco.Enabled=$false;$pkg.Enabled=$false;$ver.Enabled=$false;$acq.Enabled=$false;$sourceUrl.Enabled=$false;$artifact.Enabled=$false;$hashAlg.Enabled=$false;$hashOrigin.Enabled=$false;$hashValue.Enabled=$false;$url.Enabled=$false;$ref.Enabled=$false;$run.Text='Cancel Assessment';$progress.Visible=$true;$script:watch.Restart();$script:progressState.Stage='Preparing assessment';$script:progressState.Cancel=$false;$status.Text='Running Intelligence Assessment...';$grid.DataSource=$null;$script:resultSortColumn=$null;$script:resultSortDescending=$false;$script:displayRows=@();$summary.Text='Assessment running';$research.Controls.Clear();$research.Height=0;$script:reviewChecks=@();$notes.Clear();$outcome.SelectedIndex=0;$vtPanel.Controls.Clear();$vtPanel.Visible=$false;$script:vtReviews=@()
+ try{SetGitHubCredential;$script:worker=[PowerShell]::Create();$null=$script:worker.AddScript($workerCode);$rs=[runspacefactory]::CreateRunspace();$rs.Open();$script:worker.Runspace=$rs;$script:workerRunspace=$rs;foreach($entry in @{sharedProgress=$script:progressState;inputToken=$script:githubToken;manualInput=($mode.SelectedIndex -eq 1);inputFilename=$artifact.Text.Trim();inputAlgorithm=$hashAlg.Text;inputHash=$hashValue.Text.Trim();inputHashOrigin=$hashOrigin.Text;inputKind=$acq.Text;inputSourceUrl=$sourceUrl.Text.Trim();inputEco=$eco.Text;inputName=$pkg.Text.Trim();inputVersion=$ver.Text.Trim();inputUrl=$url.Text.Trim();inputRef=$ref.Text.Trim()}.GetEnumerator()){$rs.SessionStateProxy.SetVariable($entry.Key,$entry.Value)};$script:githubToken='';$script:workerHandle=$script:worker.BeginInvoke();$timer.Start()}catch{$script:githubToken='';Gap 'Assessment' $_.Exception.Message 'Failed';try{FinishAssessment}finally{RestoreAssessmentUI}}
+})
+function SafeCsv($s){$s=[string]$s;if($s -match '^\s*[=+@-]' -or $s -match '^[\t\r\n]'){return "'"+$s};$s}
+$export.Add_Click({try{$dlg=New-Object Windows.Forms.FolderBrowserDialog;if($dlg.ShowDialog() -ne 'OK'){return};$prefix=Join-Path $dlg.SelectedPath ('ISO-Intel-'+[datetime]::UtcNow.ToString('yyyyMMdd-HHmmss')+'-'+[guid]::NewGuid().ToString('N').Substring(0,8));$manual=[pscustomobject]@{Source='Manual Google research';Subject='Assessor';Status=$outcome.Text;Detail=$notes.Text;Advisory='';Reference='';UTC=[datetime]::UtcNow.ToString('o')};$reviewRows=@(foreach($c in $script:reviewChecks){[pscustomobject]@{Source='Manual Google query';Subject=[string]$c.Tag;Status=if($c.Checked){'Reviewed'}else{'Not reviewed'};Detail='Assessor marked status';Advisory='';Reference=('https://www.google.com/search?q='+(Enc $c.Tag));UTC=[datetime]::UtcNow.ToString('o')}});$vtRows=@(VirusTotalReviewRows);$all=@($script:rows.ToArray())+@($manual)+$reviewRows+$vtRows;$report=[ordered]@{UtilityVersion='1.3.4';Target=$script:target;GitHubBudget=$script:budget;Conclusion=($summary.Text+$(if($vtRows.Count){"`r`nManual VirusTotal research (assessor-entered): "+(($vtRows|Group-Object Status|ForEach-Object {"$($_.Name): $($_.Count)"}) -join '; ')}));Results=$all;Dependencies=@($script:deps.Values);UnresolvedDeclarations=@($script:ranges.Values);SearchQueries=$script:searches};$saved=@();$errors=@();try{ConvertTo-Json -InputObject $report -Depth 15|Set-Content -LiteralPath "$prefix.json" -Encoding UTF8;$saved+='JSON'}catch{$errors+='JSON: '+$_.Exception.Message};try{$all|ForEach-Object {$r=$_;$o=[ordered]@{};foreach($col in @('Source','Subject','Status','Detail','Advisory','Reference','UTC','DetectionReason','Context','Evidence')){$o[$col]=SafeCsv $r.$col};[pscustomobject]$o}|Export-Csv -LiteralPath "$prefix.csv" -NoTypeInformation -Encoding UTF8;$saved+='CSV'}catch{$errors+='CSV: '+$_.Exception.Message};try{BuildReport $report|Set-Content -LiteralPath "$prefix.html" -Encoding UTF8;$saved+='HTML'}catch{$errors+='HTML: '+$_.Exception.Message};[void][Windows.Forms.MessageBox]::Show("Saved: $($saved -join ", ")`r`n$prefix`r`n$($errors -join "`r`n")") }catch{[void][Windows.Forms.MessageBox]::Show($_.Exception.Message)}})
+[void]$form.ShowDialog()
