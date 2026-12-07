@@ -3,22 +3,22 @@ This PowerShell Script utility assists ISO in identifying known malicious softwa
 
 The utility uses an intelligence-driven assessment methodology that emphasizes credible, traceable and verifiable evidence to minimize unnecessary false-positive investigations.
 
-1. Intelligence Sources
+<h2>1. Intelligence Sources</h2>
 
 Theutility leverages multiple intelligence sources to identify reported malicous software and supporting security evidence.
 
-a. OSV (Open Source Vulnerabilities) - Queries package names and versions to identify known malware advisories and reported compromise incidents. <br/>
-b. OpenSSF Malicious Packages - Identifies documented malicous packages through MAL advisory records. <br/>
-c. GitHub Advisory Database - Queries malware-specific advisories associated with package names and versions. <br/>
-d. GitHub Repository Security Advisories - Reviews published repository advisories for reported malicous activity or compromise. <br/>
-e. GitHub Issues and Pull Requests - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
-f. OpenSSF Scorecoard - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
-g. Github Repository metadata - Retrieves repository identity, commit information and reported signature verification status. <br/>
-h. Official Package registries - Verifies package version availability, published metadata or assessor-supplied hashed to identify integrity discrepancies. <br/>
-i. Google Search (Manual) - Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents. <br/>
-j. VirusTotal (Manual) - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. <br/>
+a. <b>OSV (Open Source Vulnerabilities)</b> - Queries package names and versions to identify known malware advisories and reported compromise incidents. <br/>
+b. <b>OpenSSF Malicious Packages</b> - Identifies documented malicous packages through MAL advisory records. <br/>
+c. <b>GitHub Advisory Database</b> - Queries malware-specific advisories associated with package names and versions. <br/>
+d. <b>GitHub Repository Security Advisories</b> - Reviews published repository advisories for reported malicous activity or compromise. <br/>
+e. <b>GitHub Issues and Pull Requests</b> - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
+f. <b>OpenSSF Scorecoard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
+g. <b>Github Repository metadata</b> - Retrieves repository identity, commit information and reported signature verification status. <br/>
+h. <b>Official Package registries</b> - Verifies package version availability, published metadata or assessor-supplied hashed to identify integrity discrepancies. <br/>
+i. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents. <br/>
+j. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. <br/>
 
-2. Security by Deisgn and Limitations
+<h2>2. Security by Deisgn and Limitations</h2>
 
 The utility does not clone repositories, install packages, compile or execute third-party code, or upload files to VirusTotal.
 
@@ -26,7 +26,7 @@ It focuses on known malicous software intelligence rather than heuristic-based m
 
 Note: The absence of known malicious intelligence does not establish that software is malware-free or approved for department use.
 
-3. How to execture PS1 in PowerShell app:
+<h2>3. How to execture PS1 in PowerShell app:</h2>
 
 a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
