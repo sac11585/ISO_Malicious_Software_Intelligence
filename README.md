@@ -26,4 +26,11 @@ It focuses on known malicous software intelligence rather than heuristic-based m
 
 Note: The absence of known malicious intelligence does not establish that software is malware-free or approved for department use.
 
+3. How to execture PS1 in PowerShell app:
+
+a. Extract the downloaded PS1 file.
+b. Change the directory / location where the downloaed PS1 file is located.
+c. Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process
+d. Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.4.ps1"
+e. .\ISO-Malicious-Software-Intelligence-v1.3.4.ps1
 
