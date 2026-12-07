@@ -1,5 +1,5 @@
 # ISO_Malicious_Software_Intelligence
-This utility assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
+This PowerShell Script utility assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
 
 The utility uses an intelligence-driven assessment methodology that emphasizes credible, traceable and verifiable evidence to minimize unnecessary false-positive investigations.
 
