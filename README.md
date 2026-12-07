@@ -28,9 +28,9 @@ Note: The absence of known malicious intelligence does not establish that softwa
 
 3. How to execture PS1 in PowerShell app:
 
-a. Extract the downloaded PS1 file.
-b. Change the directory / location where the downloaed PS1 file is located.
-c. Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process
-d. Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.4.ps1"
+a. Extract the downloaded PS1 file. <br/>
+b. Change the directory / location where the downloaed PS1 file is located. <br/>
+c. Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process <br/>
+d. Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.4.ps1" <br/>
 e. .\ISO-Malicious-Software-Intelligence-v1.3.4.ps1
 
