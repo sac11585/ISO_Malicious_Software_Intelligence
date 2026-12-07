@@ -7,16 +7,16 @@ The utility uses an intelligence-driven assessment methodology that emphasizes c
 
 Theutility leverages multiple intelligence sources to identify reported malicous software and supporting security evidence.
 
-a. OSV (Open Source Vulnerabilities) - Queries package names and versions to identify known malware advisories and reported compromise incidents.
-b. OpenSSF Malicious Packages - Identifies documented malicous packages through MAL advisory records.
-c. GitHub Advisory Database - Queries malware-specific advisories associated with package names and versions.
-d. GitHub Repository Security Advisories - Reviews published repository advisories for reported malicous activity or compromise.
-e. GitHub Issues and Pull Requests - Searches public repository discussions for malware, compromise and supply chain attack indicators.
-f. OpenSSF Scorecoard - Retrieves repository security posture information to support supply chain risk evaluation.
-g. Github Repository metadata - Retrieves repository identity, commit information and reported signature verification status.
-h. Official Package registries - Verifies package version availability, published metadata or assessor-supplied hashed to identify integrity discrepancies.
-i. Google Search (Manual) - Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents.
-j. VirusTotal (Manual) - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation.
+a. OSV (Open Source Vulnerabilities) - Queries package names and versions to identify known malware advisories and reported compromise incidents. <br/>
+b. OpenSSF Malicious Packages - Identifies documented malicous packages through MAL advisory records. <br/>
+c. GitHub Advisory Database - Queries malware-specific advisories associated with package names and versions. <br/>
+d. GitHub Repository Security Advisories - Reviews published repository advisories for reported malicous activity or compromise. <br/>
+e. GitHub Issues and Pull Requests - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
+f. OpenSSF Scorecoard - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
+g. Github Repository metadata - Retrieves repository identity, commit information and reported signature verification status. <br/>
+h. Official Package registries - Verifies package version availability, published metadata or assessor-supplied hashed to identify integrity discrepancies. <br/>
+i. Google Search (Manual) - Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents. <br/>
+j. VirusTotal (Manual) - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. <br/>
 
 2. Security by Deisgn and Limitations
 
