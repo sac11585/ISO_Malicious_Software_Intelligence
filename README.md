@@ -18,7 +18,7 @@ h. <b>Official Package registries</b> - Verifies package version availability, p
 i. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports, security research and supply chain incidents. <br/>
 j. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. <br/>
 
-<h2>2. Security by Deisgn and Limitations</h2>
+<h2>2. Security by Design and Limitations</h2>
 
 The utility does not clone repositories, install packages, compile or execute third-party code, or upload files to VirusTotal.
 
