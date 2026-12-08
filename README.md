@@ -32,5 +32,6 @@ Note: The absence of known malicious intelligence does not establish that softwa
 a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
 c. Run the following commands in Windows CMD: <br/>
-   <pre>powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
+   <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious\Software-Intelligence-v1.3.24.ps1'" <br/>
+     powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
 
