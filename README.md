@@ -1,5 +1,5 @@
 # ISO_Malicious_Software_Intelligence 
-This PowerShell Script utility (v1.3.15) assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
+This PowerShell Script utility (v1.3.18) assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
 
 The utility uses an intelligence-driven assessment methodology that emphasizes credible, traceable and verifiable evidence to minimize unnecessary false-positive investigations.
 
@@ -14,10 +14,9 @@ The utility leverages multiple intelligence sources to identify reported malicou
   e. <b>GitHub Issues and Pull Requests</b> - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
   f. <b>OpenSSF Scorecard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
   g. <b>Github Repository metadata</b> - Retrieves repository identity, commit information and reported signature verification status. <br/>
-  h. <b>Github Dependency Graph SBOM</b> - Retrieves available default-branch dependency inventory as supplemental evidence; additional identifable versions are screened for reported malware. <br/>
-  i. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
-  j. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports and incidents. <br/>
-  k. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. </pre><br/>
+  h. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
+  i. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports and incidents. <br/>
+  j. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. </pre><br/>
 
 <h2>2. Security by Design and Limitations</h2>
 
@@ -33,6 +32,6 @@ a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
 c. Run the following PowerShell commands: <br/>
    <pre>   - Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process <br/>
-   - Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.15.ps1" <br/>
-   - .\ISO-Malicious-Software-Intelligence-v1.3.15.ps1 </pre>
+   - Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.18.ps1" <br/>
+   - .\ISO-Malicious-Software-Intelligence-v1.3.18.ps1 </pre>
 
