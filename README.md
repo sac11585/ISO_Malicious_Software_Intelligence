@@ -35,7 +35,7 @@ c. Run the following commands in Windows CMD: <br/>
    <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious-Software-Intelligence-v1.3.24.ps1'" <br/>
      powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
 
-<h2>Test cases:</h2>
+<h2>4. Test cases:</h2>
 
 a. GitHub Repository Assessment: <br/>
     - https://github.com/spring-projects/spring-petclinic <br/>
@@ -47,3 +47,8 @@ b. Individual Package Assessment: <br/>
     - nuget; Newtonsoft.Json; v13.0.3 <br/>
     - pypi; requests; v2.32.3 <br/>
     - rubygems; rails; v7.1.3 <br/>
+
+<h2>5. Create a GitHub Personal Access Token (PAT)</h2>
+
+a. Create a new GitHub account <br/>
+b. Goto Settings --> Developer Settings --> Fine-grained tokens
