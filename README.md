@@ -40,7 +40,7 @@ c. Run the following commands in Windows CMD: <br/>
 a. GitHub Repository Assessment: <br/>
     - https://github.com/spring-projects/spring-petclinic <br/>
     - https://github.com/cdcai/towerscout <br/>
-    - https://github.com/chartjs/Chart.js; Tag: v.2.9.4 <br/><br/>
+    - https://github.com/chartjs/Chart.js; Tag: v2.9.4 <br/><br/>
 b. Individual Package Assessment: <br/>
     - npm; flatmap-stream; v0.1.1 <br/>
     - npm; lodash; v4.17.21 <br/>
