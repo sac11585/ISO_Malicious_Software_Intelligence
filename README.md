@@ -12,7 +12,7 @@ b. <b>OpenSSF Malicious Packages</b> - Identifies documented malicous packages t
 c. <b>GitHub Advisory Database</b> - Queries malware-specific advisories associated with package names and versions. <br/>
 d. <b>GitHub Repository Security Advisories</b> - Reviews published repository advisories for reported malicous activity or compromise. <br/>
 e. <b>GitHub Issues and Pull Requests</b> - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
-f. <b>OpenSSF Scorecoard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
+f. <b>OpenSSF Scorecard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
 g. <b>Github Repository metadata</b> - Retrieves repository identity, commit information and reported signature verification status. <br/>
 h. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
 i. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports and incidents. <br/>
