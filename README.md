@@ -14,13 +14,14 @@ The utility leverages multiple intelligence sources to identify reported malicou
   e. <b>GitHub Issues and Pull Requests</b> - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
   f. <b>OpenSSF Scorecard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
   g. <b>Github Repository metadata</b> - Retrieves repository identity, commit information and reported signature verification status. <br/>
-  h. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
-  i. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports and incidents. <br/>
-  j. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. </pre><br/>
+  h. <b>Github Dependency Graph SBOM</b> - Retrieves available default-branch dependency inventory as supplemental evidence; additional identifable versions are screened for reported malware. <br/>
+  i. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
+  j. <b>Google Search (Manual)</b> - Generates targeted search queries to help assessors discover additional malware reports and incidents. <br/>
+  k. <b>VirusTotal (Manual)</b> - Provides available SHA-1 or SHA-256 registry hashes for manual malware reputation research and assessor validation. </pre><br/>
 
 <h2>2. Security by Design and Limitations</h2>
 
-The utility does not clone repositories, install packages, compile or execute third-party code, or upload files to VirusTotal.
+The utility uses read-only API inspection. It does not clone repositories, download package artifacts, install packages, compile or execute third-party code, or upload files to VirusTotal.
 
 It focuses on known malicous software intelligence rather than heuristic-based malware detection. Previously unkonwn malware, unresolved dependencies and uninspected binaries may not be detected.
 
