@@ -5,7 +5,7 @@ The utility uses an intelligence-driven assessment methodology that emphasizes c
 
 <h2>1. Intelligence Sources</h2>
 
-Theutility leverages multiple intelligence sources to identify reported malicous software and supporting security evidence.
+The utility leverages multiple intelligence sources to identify reported malicous software and supporting security evidence.
 
 a. <b>OSV (Open Source Vulnerabilities)</b> - Queries package names and versions to identify known malware advisories and reported compromise incidents. <br/>
 b. <b>OpenSSF Malicious Packages</b> - Identifies documented malicous packages through MAL advisory records. <br/>
