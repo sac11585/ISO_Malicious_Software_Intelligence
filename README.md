@@ -35,3 +35,15 @@ c. Run the following commands in Windows CMD: <br/>
    <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious-Software-Intelligence-v1.3.24.ps1'" <br/>
      powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
 
+<h2>Test Cases:</h2>
+
+a. GitHub Repository Assessment: <br/>
+    - https://github.com/spring-projects/spring-petclinic <br/>
+    - https://github.com/cdcai/towerscout <br/>
+    - https://github.com/chartjs/Chart.js; Tag: v.2.9.4 <br/><br/>
+b. Individual Package Assessment: <br/>
+    - npm; flatmap-stream; v0.1.1 <br/>
+    - npm; lodash; v4.17.21 <br/>
+    - nuget; Newtonsoft.Json; v13.0.3 <br/>
+    - pypi; requests; v2.32.3 <br/>
+    - rubygems; rails; v7.1.3 <br/>
