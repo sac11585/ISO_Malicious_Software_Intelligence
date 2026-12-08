@@ -27,7 +27,7 @@ It focuses on known malicous software intelligence rather than heuristic-based m
 
 Note: The absence of known malicious intelligence does not establish that software is malware-free or approved for department use.
 
-<h2>3. How to execture PS1 in PowerShell app:</h2>
+<h2>3. How to execute PS1:</h2>
 
 a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
@@ -35,7 +35,7 @@ c. Run the following commands in Windows CMD: <br/>
    <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious-Software-Intelligence-v1.3.24.ps1'" <br/>
      powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
 
-<h2>Test Cases:</h2>
+<h2>Test cases:</h2>
 
 a. GitHub Repository Assessment: <br/>
     - https://github.com/spring-projects/spring-petclinic <br/>
