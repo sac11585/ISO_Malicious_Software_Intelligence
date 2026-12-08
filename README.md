@@ -31,7 +31,7 @@ Note: The absence of known malicious intelligence does not establish that softwa
 a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
 c. Run the following PowerShell commands: <br/>
-   - Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process <br/>
+   <pre>   - Set-ExecutionPolicy -ExecutionPolicy RemoteSigned - Scope Process <br/>
    - Unblock-File -LiteralPath ".\ISO-Malicious-Software-Intelligence-v1.3.4.ps1" <br/>
-   - .\ISO-Malicious-Software-Intelligence-v1.3.10.ps1
+   - .\ISO-Malicious-Software-Intelligence-v1.3.10.ps1 </pre>
 
