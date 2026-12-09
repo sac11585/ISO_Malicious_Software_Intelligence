@@ -7,12 +7,12 @@ The utility uses an intelligence-driven assessment methodology that emphasizes c
 
 The utility leverages multiple intelligence sources to identify reported malicous software and supporting security evidence.
 
-<pre>  a. <b>OSV (Open Source Vulnerabilities)</b> - Queries package names and versions to identify known malware advisories and reported incidents. <br/>
+<pre>  a. <b>OSV (Open Source Vulnerabilities - https://osv.dev/)</b> - Queries package names and versions to identify known malware advisories and reported incidents. <br/>
   b. <b>OpenSSF Malicious Packages</b> - Identifies documented malicous packages through MAL advisory records. <br/>
-  c. <b>GitHub Advisory Database</b> - Queries malware-specific advisories associated with package names and versions. <br/>
+  c. <b>GitHub Advisory Database (https://github.com/advisories)</b> - Queries malware-specific advisories associated with package names and versions. <br/>
   d. <b>GitHub Repository Security Advisories</b> - Reviews published repository advisories for reported malicous activity or compromise. <br/>
   e. <b>GitHub Issues and Pull Requests</b> - Searches public repository discussions for malware, compromise and supply chain attack indicators. <br/>
-  f. <b>OpenSSF Scorecard</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
+  f. <b>OpenSSF Scorecard (https://scorecard.dev/)</b> - Retrieves repository security posture information to support supply chain risk evaluation. <br/>
   g. <b>Github Repository metadata</b> - Retrieves repository identity, commit information and reported signature verification status. <br/>
   h. <b>Github Dependency Graph SBOM</b> - Retrieves available default-branch dependency inventory as supplemental evidence. Additional identifiable versions are screened for reported malware.<br/>
   i. <b>Official Package registries</b> - Verifies package version availability or published metadata to identify integrity discrepancies. <br/>
