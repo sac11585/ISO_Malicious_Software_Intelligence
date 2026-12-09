@@ -1,5 +1,5 @@
 # ISO_Malicious_Software_Intelligence 
-This PowerShell Script utility (v1.3.24) assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
+This PowerShell Script utility (v1.3.25) assists ISO in identifying known malicious software, compromised packages, and software supply chain attacks prior to departmental software adoption.
 
 The utility uses an intelligence-driven assessment methodology that emphasizes credible, traceable and verifiable evidence to minimize unnecessary false-positive investigations.
 
@@ -32,14 +32,14 @@ Note: The absence of known malicious intelligence does not establish that softwa
 a. Extract the downloaded PS1 file. <br/>
 b. Change the directory / location where the downloaed PS1 file is located. <br/>
 c. Run the following commands in Windows CMD: <br/>
-   <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious-Software-Intelligence-v1.3.24.ps1'" <br/>
-     powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.24.ps1"</pre>
+   <pre>     powershell.exe -NoProfile -Command "Unblock-File -LiteralPath '.\ISO-Malicious-Software-Intelligence-v1.3.25.ps1'" <br/>
+     powershell.exe -NoProfile -ExecutionPolicy RemoteSigned -File ".\ISO-Malicious-Software-Intelligence-v1.3.25.ps1"</pre>
 
 <h2>4. Test cases:</h2>
 
 a. GitHub Repository Assessment: <br/>
     - https://github.com/spring-projects/spring-petclinic <br/>
-    - https://github.com/cdcai/towerscout <br/>
+    - https://github.com/cdcai/towerscout; Tag: v0.1.3-rc.1 <br/>
     - https://github.com/chartjs/Chart.js; Tag: v2.9.4 <br/><br/>
 b. Individual Package Assessment: <br/>
     - npm; flatmap-stream; v0.1.1 <br/>
